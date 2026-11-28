@@ -35,8 +35,6 @@ G_DECLARE_FINAL_TYPE (FpiDeviceElanmoc, fpi_device_elanmoc, FPI, DEVICE_ELANMOC,
 #define ELAN_EP_IMG_IN (0x2 | LIBUSB_ENDPOINT_IN)
 
 #define ELAN_MOC_CMD_TIMEOUT 5000
-/* Conservative; the minimum is unmeasured. */
-#define ELAN_LEGACY_RESET_DELAY_MS 2000
 #define ELAN_MOC_CAL_RETRY 500
 #define ELAN_MOC_ENROLL_TIMES 9
 #define ELAN_MAX_USER_ID_LEN 92
@@ -93,13 +91,6 @@ static const struct elanmoc_cmd elanmoc_verify_cmd = {
   .resp_len = 2,
 };
 
-/* 04f3:0c5e identify. Reply byte 1: matched slot or status code. */
-static const struct elanmoc_cmd elanmoc_legacy_identify_cmd = {
-  .cmd_header = {0x40, 0xff, 0x03},
-  .cmd_len = 3,
-  .resp_len = 2,
-};
-
 static const struct elanmoc_cmd elanmoc_above_cmd = {
   .cmd_header = {0x40, 0xff, 0x02},
   .cmd_len = 3,
@@ -134,13 +125,6 @@ static const struct elanmoc_cmd elanmoc_get_userid_cmd = {
   .cmd_header = {0x43, 0x21, 0x00},
   .cmd_len = 3,
   .resp_len = 97,
-};
-
-/* 04f3:0c5e finger info, firmware 0x3014. */
-static const struct elanmoc_cmd elanmoc_legacy_finger_info_cmd = {
-  .cmd_header = {0x40, 0xff, 0x12},
-  .cmd_len = 4,
-  .resp_len = 71,
 };
 
 static const struct elanmoc_cmd elanmoc_set_mod_cmd = {
@@ -209,5 +193,4 @@ struct _FpiDeviceElanmoc
   int             cmd_retry_cnt;
   int             list_index;
   GPtrArray      *list_result;
-  GError         *cancel_error;
 };

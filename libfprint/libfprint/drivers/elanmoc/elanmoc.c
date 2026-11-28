@@ -21,12 +21,10 @@
 #include "drivers_api.h"
 #include "fpi-byte-reader.h"
 #include "elanmoc.h"
-#include "elanmoc-legacy-storage.h"
 
 G_DEFINE_TYPE (FpiDeviceElanmoc, fpi_device_elanmoc, FP_TYPE_DEVICE)
 
 static const FpIdEntry id_table[] = {
-  { .vid = 0x04f3,  .pid = 0x0c5e,  },
   { .vid = 0x04f3,  .pid = 0x0c7d,  },
   { .vid = 0x04f3,  .pid = 0x0c7e,  },
   { .vid = 0x04f3,  .pid = 0x0c82,  },
@@ -55,7 +53,6 @@ typedef void (*SynCmdMsgCallback) (FpiDeviceElanmoc *self,
 typedef struct
 {
   SynCmdMsgCallback callback;
-  guint empty_reads;
 } CommandData;
 
 static uint8_t *
@@ -92,7 +89,7 @@ elanmoc_cmd_ack_cb (FpiDeviceElanmoc *self,
       return;
     }
 
-  if (length_in != 2 || buffer_in[0] != 0x40 || buffer_in[1] != 0x00)
+  if (buffer_in[0] != 0x40 && buffer_in[1] != 0x00 )
     {
       fpi_ssm_mark_failed (self->task_ssm,
                            fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
@@ -130,12 +127,6 @@ fp_cmd_receive_cb (FpiUsbTransfer *transfer,
   /* skip zero length package */
   if (transfer->actual_length == 0)
     {
-      if (++data->empty_reads > 3)
-        {
-          fpi_ssm_mark_failed (transfer->ssm, fpi_device_error_new_msg (
-            FP_DEVICE_ERROR_PROTO, "ELAN returned four empty USB replies"));
-          return;
-        }
       fpi_ssm_jump_to_state (transfer->ssm, ssm_state);
       return;
     }
@@ -206,8 +197,7 @@ fp_cmd_ssm_done (FpiSsm *ssm, FpDevice *dev, GError *error)
   FpiDeviceElanmoc *self = FPI_DEVICE_ELANMOC (dev);
   CommandData *data = fpi_ssm_get_data (ssm);
 
-  if (self->cmd_ssm == ssm)
-    self->cmd_ssm = NULL;
+  self->cmd_ssm = NULL;
 
   if (error)
     {
@@ -250,35 +240,6 @@ elanmoc_get_cmd (FpDevice *device, guint8 *buffer_out,
   fpi_ssm_set_data (self->cmd_ssm, data, (GDestroyNotify) fp_cmd_ssm_done_data_free);
 
   fpi_ssm_start (self->cmd_ssm, fp_cmd_ssm_done);
-}
-
-/* Cancellation completes only after the legacy abort OUT transfer. */
-static void
-elanmoc_cancel_done_cb (FpiDeviceElanmoc *self,
-                        uint8_t *buffer_in G_GNUC_UNUSED,
-                        gsize length_in,
-                        GError *error)
-{
-  g_autoptr(GError) cancelled = g_steal_pointer (&self->cancel_error);
-  if (error)
-    fpi_ssm_mark_failed (self->task_ssm, error);
-  else if (length_in != 0)
-    fpi_ssm_mark_failed (self->task_ssm, fpi_device_error_new (FP_DEVICE_ERROR_PROTO));
-  else
-    fpi_ssm_mark_failed (self->task_ssm, g_steal_pointer (&cancelled));
-}
-
-static gboolean
-elanmoc_handle_cancel (FpiDeviceElanmoc *self, GError *error)
-{
-  if (g_usb_device_get_pid (fpi_device_get_usb_device (FP_DEVICE (self))) != 0x0c5e ||
-      !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-    return FALSE;
-
-  self->cancel_error = error;
-  elanmoc_get_cmd (FP_DEVICE (self), elanmoc_compose_cmd (&elanmoc_above_cmd),
-                   elanmoc_above_cmd.cmd_len, 0, FALSE, elanmoc_cancel_done_cb);
-  return TRUE;
 }
 
 enum enroll_states {
@@ -347,7 +308,7 @@ elanmoc_get_enrolled_cb (FpiDeviceElanmoc *self,
       return;
     }
 
-  if (length_in != 2 || buffer_in[0] != 0x40 || buffer_in[1] > 10)
+  if (buffer_in[0] != 0x40)
     {
       fpi_ssm_mark_failed (self->task_ssm,
                            fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
@@ -359,27 +320,6 @@ elanmoc_get_enrolled_cb (FpiDeviceElanmoc *self,
                buffer_in[0],
                buffer_in[1]);
       self->curr_enrolled = buffer_in[1];
-      if (g_usb_device_get_pid (fpi_device_get_usb_device (FP_DEVICE (self))) == 0x0c5e &&
-          self->curr_enrolled == 0)
-        {
-          FpDevice *device = FP_DEVICE (self);
-          FpiDeviceAction action = fpi_device_get_current_action (device);
-          if (action == FPI_DEVICE_ACTION_VERIFY || action == FPI_DEVICE_ACTION_IDENTIFY)
-            {
-              if (action == FPI_DEVICE_ACTION_VERIFY)
-                {
-                  fpi_device_verify_report (device, FPI_MATCH_FAIL, NULL, NULL);
-                  fpi_device_verify_complete (device, NULL);
-                }
-              else
-                {
-                  fpi_device_identify_report (device, NULL, NULL, NULL);
-                  fpi_device_identify_complete (device, NULL);
-                }
-              fpi_ssm_mark_completed (self->task_ssm);
-              return;
-            }
-        }
       fpi_ssm_next_state (self->task_ssm);
     }
 }
@@ -396,7 +336,7 @@ elanmoc_reenroll_cb (FpiDeviceElanmoc *self,
       return;
     }
 
-  if (length_in != 2 || buffer_in[0] != 0x40)
+  if (buffer_in[0] != 0x40)
     {
       fpi_ssm_mark_failed (self->task_ssm,
                            fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
@@ -428,13 +368,11 @@ elanmoc_enroll_cb (FpiDeviceElanmoc *self,
 {
   if (error)
     {
-      if (elanmoc_handle_cancel (self, error))
-        return;
       fpi_ssm_mark_failed (self->task_ssm, error);
       return;
     }
 
-  if (length_in != 2 || buffer_in[0] != 0x40)
+  if (buffer_in[0] != 0x40)
     {
       fpi_ssm_mark_failed (self->task_ssm,
                            fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
@@ -453,13 +391,20 @@ elanmoc_enroll_cb (FpiDeviceElanmoc *self,
         }
 
       if (self->num_frames == self->max_moc_enroll_time && buffer_in[1] == ELAN_MSG_OK)
-        fpi_ssm_next_state (self->task_ssm);
+        {
+          fpi_ssm_next_state (self->task_ssm);
+        }
       else if (self->num_frames < self->max_moc_enroll_time)
-        fpi_ssm_jump_to_state (self->task_ssm, MOC_ENROLL_WAIT_FINGER);
+        {
+          fpi_ssm_jump_to_state (self->task_ssm, MOC_ENROLL_WAIT_FINGER);
+        }
       else
-        fpi_ssm_mark_failed (self->task_ssm,
-                             fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
-                                                       "Enrollment stage count exceeded"));
+        {
+          fpi_ssm_mark_failed (self->task_ssm,
+                               fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                                         "Enrollment failed (status 0x%02x)",
+                                                         buffer_in[1]));
+        }
     }
 }
 
@@ -475,7 +420,13 @@ elanmoc_commit_cb (FpiDeviceElanmoc *self,
       return;
     }
 
-  if (length_in != 2 || buffer_in[0] != 0x40 || buffer_in[1] != 0x00)
+  if (length_in == 0)
+    {
+      fpi_ssm_next_state (self->task_ssm);
+      return;
+    }
+
+  if (buffer_in[0] != 0x40 && buffer_in[1] != 0x00 )
     {
       fpi_ssm_mark_failed (self->task_ssm,
                            fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
@@ -504,20 +455,6 @@ elan_enroll_run_state (FpiSsm *ssm, FpDevice *dev)
       break;
 
     case MOC_ENROLL_REENROLL_CHECK:
-      /* Firmware 0x3014 does not answer the re-enrollment check. */
-      if (g_usb_device_get_pid (fpi_device_get_usb_device (dev)) == 0x0c5e)
-        {
-          if (self->curr_enrolled >= ELAN_MAX_ENROLL_NUM + 1)
-            {
-              fpi_ssm_mark_failed (
-                  ssm, fpi_device_error_new (FP_DEVICE_ERROR_DATA_FULL));
-              break;
-            }
-          self->num_frames = 0;
-          fp_info ("elanmoc 04f3:0c5e: skipping unsupported re-enroll check");
-          fpi_ssm_next_state (ssm);
-          break;
-        }
       data = fpi_ssm_get_data (ssm);
       cmd_buf = elanmoc_compose_cmd (&elanmoc_check_reenroll_cmd);
       memcpy (cmd_buf + 3, data, ELAN_USERDATE_SIZE);
@@ -534,23 +471,9 @@ elan_enroll_run_state (FpiSsm *ssm, FpDevice *dev)
 
     case MOC_ENROLL_COMMIT_RESULT:
       data = fpi_ssm_get_data (ssm);
-      if (g_usb_device_get_pid (fpi_device_get_usb_device (dev)) == 0x0c5e)
-        {
-          cmd_buf = g_malloc0 (ELAN_LEGACY_DELETE_SIZE);
-          if (elan_legacy_build_identity (0x11, data + 3, data[2], cmd_buf) < 0)
-            {
-              g_free (cmd_buf);
-              fpi_ssm_mark_failed (ssm, fpi_device_error_new (FP_DEVICE_ERROR_DATA_INVALID));
-              return;
-            }
-          elanmoc_get_cmd (dev, cmd_buf, ELAN_LEGACY_DELETE_SIZE, 2, FALSE, elanmoc_commit_cb);
-        }
-      else
-        {
-          cmd_buf = elanmoc_compose_cmd (&elanmoc_enroll_commit_cmd);
-          memcpy (cmd_buf + 5, data, ELAN_USERDATE_SIZE);
-          elanmoc_get_cmd (dev, cmd_buf, elanmoc_enroll_commit_cmd.cmd_len, elanmoc_enroll_commit_cmd.resp_len, 0, elanmoc_commit_cb);
-        }
+      cmd_buf = elanmoc_compose_cmd (&elanmoc_enroll_commit_cmd);
+      memcpy (cmd_buf + 5, data, ELAN_USERDATE_SIZE);
+      elanmoc_get_cmd (dev, cmd_buf, elanmoc_enroll_commit_cmd.cmd_len, elanmoc_enroll_commit_cmd.resp_len, 0, elanmoc_commit_cb);
       break;
     }
 }
@@ -567,31 +490,6 @@ task_ssm_done (FpiSsm *ssm, FpDevice *dev, GError *error)
     fpi_device_action_error (dev, error);
 }
 
-static gboolean
-elanmoc_user_id_valid (const guint8 *userid, gsize length)
-{
-  if (length < 24 || memcmp (userid, "FP1-", 4) != 0 ||
-      memchr (userid, 0, length) ||
-      !g_utf8_validate ((const gchar *) userid, length, NULL) ||
-      userid[12] != '-' || userid[14] != '-' || userid[23] != '-')
-    return FALSE;
-
-  guint ymd = 0;
-  for (gsize i = 4; i < 12; i++)
-    {
-      if (!g_ascii_isdigit (userid[i]))
-        return FALSE;
-      ymd = ymd * 10 + userid[i] - '0';
-    }
-  for (gsize i = 15; i < 23; i++)
-    if (!g_ascii_isxdigit (userid[i]))
-      return FALSE;
-
-  gint finger = g_ascii_xdigit_value (userid[13]);
-  return finger >= FP_FINGER_FIRST && finger <= FP_FINGER_LAST &&
-         (ymd == 0 || g_date_valid_dmy (ymd % 100, (ymd / 100) % 100, ymd / 10000));
-}
-
 static FpPrint *
 create_print_from_response (FpiDeviceElanmoc *self,
                             uint8_t          *buffer_in,
@@ -605,7 +503,7 @@ create_print_from_response (FpiDeviceElanmoc *self,
   g_autofree gchar *userid_safe = NULL;
   int userid_len = 0;
 
-  if (length_in < 5 || buffer_in[0] != 0x43)
+  if (buffer_in[0] != 0x43)
     {
       g_propagate_error (error,
                          fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
@@ -628,14 +526,6 @@ create_print_from_response (FpiDeviceElanmoc *self,
       g_propagate_error (error,
                          fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
                                                    "Packet too short for payload length!"));
-      return NULL;
-    }
-
-  if (userid_len >= 4 && memcmp (buffer_in + 5, "FP1-", 4) == 0 &&
-      !elanmoc_user_id_valid (buffer_in + 5, userid_len))
-    {
-      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
-                           "Malformed Linux fingerprint identity fields");
       return NULL;
     }
 
@@ -662,86 +552,6 @@ create_print_from_response (FpiDeviceElanmoc *self,
   return print;
 }
 
-static FpPrint *
-create_print_from_0c5e_response (FpiDeviceElanmoc *self,
-                                 uint8_t          *buffer_in,
-                                 gsize             length_in,
-                                 GError          **error)
-{
-  FpPrint *print;
-  GVariant *uid;
-  GVariant *data;
-  guint8 userid_len;
-  const guint8 *userid;
-  g_autofree gchar *userid_safe = NULL;
-
-  if ((length_in != ELAN_LEGACY_INFO_SIZE && length_in != ELAN_LEGACY_INFO_FULL_SIZE) ||
-      buffer_in[0] != 0x40 || buffer_in[1] != 0)
-    {
-      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
-                           "Invalid legacy finger-info frame");
-      return NULL;
-    }
-
-  gboolean all_zero = TRUE, all_ff = TRUE;
-  for (gsize i = 3; i < length_in; i++)
-    {
-      all_zero &= buffer_in[i] == 0;
-      all_ff &= buffer_in[i] == 0xff;
-    }
-  if (all_zero || all_ff)
-    {
-      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
-                           "Empty identity inside the active record bank");
-      return NULL;
-    }
-
-  /* Records not created by libfprint never authenticate a Linux print. */
-  if (memcmp (buffer_in + 7, "FP1-", 4) != 0)
-    return NULL;
-
-  userid_len = buffer_in[6];
-  if (userid_len > ELAN_LEGACY_UID_MAX ||
-      !elanmoc_user_id_valid (buffer_in + 7, userid_len))
-    {
-      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
-                           "Invalid Linux identity in legacy finger-info");
-      return NULL;
-    }
-  userid = buffer_in + 7;
-  userid_safe = g_strndup ((const gchar *) userid, userid_len);
-
-  print = fp_print_new (FP_DEVICE (self));
-
-  uid = g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
-                                   userid,
-                                   userid_len,
-                                   1);
-
-  data = g_variant_new ("(yy@ay)",
-                        0,
-                        0,
-                        uid);
-
-  fpi_print_set_type (print, FPI_PRINT_RAW);
-  fpi_print_set_device_stored (print, TRUE);
-
-  g_object_set (print,
-                "fpi-data", data,
-                "description", userid_safe,
-                NULL);
-
-  if (!fpi_print_fill_from_user_id (print, userid_safe))
-    {
-      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
-                           "Unparseable Linux fingerprint identity");
-      g_object_unref (print);
-      return NULL;
-    }
-
-  return print;
-}
-
 static void
 elanmoc_get_userid_cb (FpiDeviceElanmoc *self,
                        uint8_t          *buffer_in,
@@ -756,7 +566,7 @@ elanmoc_get_userid_cb (FpiDeviceElanmoc *self,
       return;
     }
 
-  if (length_in < 2 || buffer_in[0] != 0x43)
+  if (buffer_in[0] != 0x43)
     {
       fpi_ssm_mark_failed (self->task_ssm,
                            fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
@@ -792,46 +602,6 @@ elanmoc_get_userid_cb (FpiDeviceElanmoc *self,
 }
 
 static void
-elanmoc_get_finger_info (FpDevice *device,
-                         guint8 slot,
-                         SynCmdMsgCallback callback)
-{
-  guint8 *cmd_buf;
-  guint16 pid;
-
-  pid = g_usb_device_get_pid (fpi_device_get_usb_device (device));
-
-  if (pid == 0x0c5e)
-    {
-      cmd_buf = elanmoc_compose_cmd (&elanmoc_legacy_finger_info_cmd);
-
-      cmd_buf[3] = slot;
-
-      fp_info ("elanmoc 04f3:0c5e: requesting legacy finger info for slot %u",
-               slot);
-
-      elanmoc_get_cmd (device,
-                       cmd_buf,
-                       elanmoc_legacy_finger_info_cmd.cmd_len,
-                       elanmoc_legacy_finger_info_cmd.resp_len,
-                       0,
-                       callback);
-    }
-  else
-    {
-      cmd_buf = elanmoc_compose_cmd (&elanmoc_get_userid_cmd);
-      cmd_buf[2] = slot;
-
-      elanmoc_get_cmd (device,
-                       cmd_buf,
-                       elanmoc_get_userid_cmd.cmd_len,
-                       elanmoc_get_userid_cmd.resp_len,
-                       0,
-                       callback);
-    }
-}
-
-static void
 elan_list_run_state (FpiSsm *ssm, FpDevice *dev)
 {
   FpiDeviceElanmoc *self = FPI_DEVICE_ELANMOC (dev);
@@ -843,13 +613,12 @@ elan_list_run_state (FpiSsm *ssm, FpDevice *dev)
       cmd_buf = elanmoc_compose_cmd (&enrolled_number_cmd);
       elanmoc_get_cmd (dev, cmd_buf, enrolled_number_cmd.cmd_len, enrolled_number_cmd.resp_len, 0, elanmoc_get_enrolled_cb);
       self->list_index = 0;
-      self->cmd_retry_cnt = 3;
       break;
 
     case MOC_LIST_GET_FINGER:
-      elanmoc_get_finger_info (dev,
-                               self->list_index,
-                               elanmoc_get_userid_cb);
+      cmd_buf = elanmoc_compose_cmd (&elanmoc_get_userid_cmd);
+      cmd_buf[2] = self->list_index;
+      elanmoc_get_cmd (dev, cmd_buf, elanmoc_get_userid_cmd.cmd_len, elanmoc_get_userid_cmd.resp_len, 0, elanmoc_get_userid_cb);
       break;
     }
 }
@@ -858,13 +627,6 @@ static void
 elanmoc_list (FpDevice *device)
 {
   FpiDeviceElanmoc *self = FPI_DEVICE_ELANMOC (device);
-
-  if (g_usb_device_get_pid (fpi_device_get_usb_device (device)) == 0x0c5e)
-    {
-      fpi_device_list_complete (device, NULL,
-                                fpi_device_error_new (FP_DEVICE_ERROR_NOT_SUPPORTED));
-      return;
-    }
 
   self->list_result = g_ptr_array_new_with_free_func (g_object_unref);
   self->task_ssm = fpi_ssm_new (FP_DEVICE (self),
@@ -887,7 +649,6 @@ elanmoc_match_report_cb (FpiDeviceElanmoc *self,
 {
   FpDevice *device = FP_DEVICE (self);
   FpPrint *print = NULL;
-  FpPrint *verify_print = NULL;
   GPtrArray *prints;
   gboolean found = FALSE;
   guint index;
@@ -898,9 +659,7 @@ elanmoc_match_report_cb (FpiDeviceElanmoc *self,
       return;
     }
 
-  if (length_in < 2 || buffer_in[0] !=
-      (g_usb_device_get_pid (
-         fpi_device_get_usb_device (device)) == 0x0c5e ? 0x40 : 0x43))
+  if (buffer_in[0] != 0x43)
     {
       fpi_ssm_mark_failed (self->task_ssm,
                            fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
@@ -908,81 +667,28 @@ elanmoc_match_report_cb (FpiDeviceElanmoc *self,
       return;
     }
 
-  if (g_usb_device_get_pid (
-        fpi_device_get_usb_device (FP_DEVICE (self))) == 0x0c5e)
-    print = create_print_from_0c5e_response (self,
-                                             buffer_in,
-                                             length_in,
-                                             &error);
-  else
-    print = create_print_from_response (self,
-                                        buffer_in,
-                                        length_in,
-                                        &error);
+  print = create_print_from_response (self, buffer_in, length_in, &error);
 
   if (!print)
     {
-      if (!error &&
-          g_usb_device_get_pid (
-            fpi_device_get_usb_device (FP_DEVICE (self))) == 0x0c5e)
-        {
-          fp_info ("0c5e: matched fingerprint is not managed by libfprint");
-
-          if (fpi_device_get_current_action (device) ==
-              FPI_DEVICE_ACTION_IDENTIFY)
-            {
-              fpi_device_identify_report (device,
-                                          NULL,
-                                          NULL,
-                                          NULL);
-              fpi_device_identify_complete (device, NULL);
-            }
-          else
-            {
-              fpi_device_verify_report (device,
-                                        FPI_MATCH_FAIL,
-                                        NULL,
-                                        NULL);
-              fpi_device_verify_complete (device, NULL);
-            }
-
-          fpi_ssm_next_state (self->task_ssm);
-          return;
-        }
-
       fpi_ssm_mark_failed (self->task_ssm, error);
       return;
     }
 
-  fp_info ("Sensor identity read; checking the requested Linux reference");
+  fp_info ("Verify/Identify successful for: %s", fp_print_get_description (print));
 
-  if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_IDENTIFY)
-    {
-      fpi_device_get_identify_data (device, &prints);
-      found = g_ptr_array_find_with_equal_func (prints,
-                                                print,
-                                                (GEqualFunc) fp_print_equal,
-                                                &index);
+  fpi_device_get_identify_data (device, &prints);
+  found = g_ptr_array_find_with_equal_func (prints,
+                                            print,
+                                            (GEqualFunc) fp_print_equal,
+                                            &index);
 
-      if (found)
-        fpi_device_identify_report (device, g_ptr_array_index (prints, index), print, NULL);
-      else
-        fpi_device_identify_report (device, NULL, print, NULL);
-
-      fpi_device_identify_complete (device, NULL);
-    }
+  if (found)
+    fpi_device_identify_report (device, g_ptr_array_index (prints, index), print, NULL);
   else
-    {
-      fpi_device_get_verify_data (device, &verify_print);
+    fpi_device_identify_report (device, NULL, print, NULL);
 
-      if (fp_print_equal (verify_print, print))
-        fpi_device_verify_report (device, FPI_MATCH_SUCCESS, print, NULL);
-      else
-        fpi_device_verify_report (device, FPI_MATCH_FAIL, print, NULL);
-      fpi_device_verify_complete (device, NULL);
-    }
-
-  fpi_ssm_next_state (self->task_ssm);
+  fpi_device_identify_complete (device, NULL);
 }
 
 static void
@@ -990,13 +696,11 @@ identify_status_report (FpiDeviceElanmoc *self, int verify_status_id,
                         int data, GError *error)
 {
   FpDevice *device = FP_DEVICE (self);
+  guint8 *cmd_buf = NULL;
 
   if (error)
     {
-      if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_VERIFY)
-        fpi_device_verify_complete (device, error);
-      else
-        fpi_device_identify_complete (device, error);
+      fpi_device_identify_complete (device, error);
       return;
     }
 
@@ -1006,16 +710,8 @@ identify_status_report (FpiDeviceElanmoc *self, int verify_status_id,
       {
         if (data == ELAN_MSG_VERIFY_ERR)
           {
-            if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_VERIFY)
-              {
-                fpi_device_verify_report (device, FPI_MATCH_FAIL, NULL, NULL);
-                fpi_device_verify_complete (device, NULL);
-              }
-            else
-              {
-                fpi_device_identify_report (device, NULL, NULL, NULL);
-                fpi_device_identify_complete (device, NULL);
-              }
+            fpi_device_identify_report (device, NULL, NULL, NULL);
+            fpi_device_identify_complete (device, NULL);
           }
         else
           {
@@ -1034,35 +730,24 @@ identify_status_report (FpiDeviceElanmoc *self, int verify_status_id,
                 retry_error = fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL);
               }
 
-            if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_VERIFY)
-              {
-                fpi_device_verify_report (device, FPI_MATCH_ERROR, NULL, retry_error);
-                fpi_device_verify_complete (device, NULL);
-              }
-            else
-              {
-                fpi_device_identify_report (device, NULL, NULL, retry_error);
-                fpi_device_identify_complete (device, NULL);
-              }
+            fpi_device_identify_report (device, NULL, NULL, retry_error);
+            fpi_device_identify_complete (device, NULL);
           }
         break;
       }
 
     case RSP_VERIFY_OK:
       {
-        fp_dbg ("Verify was successful! for user: %d mesg_code: %d ",
-                data, verify_status_id);
-
-        elanmoc_get_finger_info (device,
-                                 data,
-                                 elanmoc_match_report_cb);
+        fp_dbg ("Identify was successful! for user: %d mesg_code: %d ", data, verify_status_id);
+        cmd_buf = elanmoc_compose_cmd (&elanmoc_get_userid_cmd);
+        cmd_buf[2] = data;
+        elanmoc_get_cmd (device, cmd_buf, elanmoc_get_userid_cmd.cmd_len, elanmoc_get_userid_cmd.resp_len, 0, elanmoc_match_report_cb);
         break;
       }
     }
 }
 
 enum identify_states {
-  IDENTIFY_GET_ENROLLED,
   IDENTIFY_SET_MODE,
   IDENTIFY_WAIT_FINGER,
   IDENTIFY_NUM_STATES,
@@ -1076,40 +761,19 @@ elanmoc_identify_cb (FpiDeviceElanmoc *self,
 {
   if (error)
     {
-      if (elanmoc_handle_cancel (self, error))
-        return;
       fpi_ssm_mark_failed (self->task_ssm, error);
       return;
     }
 
-  if (length_in != 2 || buffer_in[0] != 0x40)
-    {
-      fpi_ssm_mark_failed (self->task_ssm, fpi_device_error_new_msg (
-        FP_DEVICE_ERROR_PROTO, "Malformed ELAN elanmoc_identify_cb reply (%zu bytes)", length_in));
-      return;
-    }
-
   if (buffer_in[1] == ELAN_MSG_VERIFY_ERR)
-    {
-      identify_status_report (self, RSP_VERIFY_FAIL,
-                              buffer_in[1], error);
-
-      fpi_ssm_next_state (self->task_ssm);
-      return;
-    }
-
-  if (buffer_in[1] <= ELAN_MAX_ENROLL_NUM)
-    {
-      /* The SSM completes in elanmoc_match_report_cb(). */
-      identify_status_report (self, RSP_VERIFY_OK,
-                              buffer_in[1], error);
-      return;
-    }
-
-  identify_status_report (self, RSP_VERIFY_FAIL,
-                          buffer_in[1], error);
-
+    identify_status_report (self, RSP_VERIFY_FAIL,
+                            buffer_in[1], error);
+  else if (buffer_in[1] <= ELAN_MAX_ENROLL_NUM)
+    identify_status_report (self, RSP_VERIFY_OK, buffer_in[1], error);
+  else
+    identify_status_report (self, RSP_VERIFY_FAIL, buffer_in[1], error);
   fpi_ssm_next_state (self->task_ssm);
+
 }
 
 static void
@@ -1120,17 +784,6 @@ elan_identify_run_state (FpiSsm *ssm, FpDevice *dev)
   fp_info ("elanmoc %s ", __func__);
   switch (fpi_ssm_get_cur_state (ssm))
     {
-    case IDENTIFY_GET_ENROLLED:
-      if (g_usb_device_get_pid (fpi_device_get_usb_device (dev)) != 0x0c5e)
-        {
-          fpi_ssm_next_state (ssm);
-          break;
-        }
-      cmd_buf = elanmoc_compose_cmd (&enrolled_number_cmd);
-      elanmoc_get_cmd (dev, cmd_buf, enrolled_number_cmd.cmd_len,
-                       enrolled_number_cmd.resp_len, FALSE, elanmoc_get_enrolled_cb);
-      break;
-
     case IDENTIFY_SET_MODE:
       fp_info ("elanmoc %s IDENTIFY_SET_MODE", __func__);
       cmd_buf = elanmoc_compose_cmd (&elanmoc_set_mod_cmd);
@@ -1139,36 +792,9 @@ elan_identify_run_state (FpiSsm *ssm, FpDevice *dev)
       break;
 
     case IDENTIFY_WAIT_FINGER:
-      fp_info ("elanmoc %s VERIFY_WAIT_FINGER", __func__);
-
-      if (g_usb_device_get_pid (
-            fpi_device_get_usb_device (dev)) == 0x0c5e)
-        {
-          fp_info ("elanmoc 04f3:0c5e: using legacy identify command");
-
-          cmd_buf = elanmoc_compose_cmd (
-            &elanmoc_legacy_identify_cmd);
-
-          elanmoc_get_cmd (
-            dev,
-            cmd_buf,
-            elanmoc_legacy_identify_cmd.cmd_len,
-            elanmoc_legacy_identify_cmd.resp_len,
-            1,
-            elanmoc_identify_cb);
-        }
-      else
-        {
-          cmd_buf = elanmoc_compose_cmd (&elanmoc_verify_cmd);
-
-          elanmoc_get_cmd (
-            dev,
-            cmd_buf,
-            elanmoc_verify_cmd.cmd_len,
-            elanmoc_verify_cmd.resp_len,
-            1,
-            elanmoc_identify_cb);
-        }
+      fp_info ("elanmoc %s IDENTIFY_WAIT_FINGER", __func__);
+      cmd_buf = elanmoc_compose_cmd (&elanmoc_verify_cmd);
+      elanmoc_get_cmd (dev, cmd_buf, elanmoc_verify_cmd.cmd_len, elanmoc_verify_cmd.resp_len, 1, elanmoc_identify_cb);
       break;
     }
 }
@@ -1187,14 +813,6 @@ elanmoc_enroll (FpDevice *device)
   fpi_device_get_enroll_data (device, &print);
   user_id = fpi_print_generate_user_id (print);
   user_id_len = strlen (user_id);
-  if (g_usb_device_get_pid (fpi_device_get_usb_device (device)) == 0x0c5e &&
-      user_id_len > ELAN_LEGACY_UID_MAX)
-    {
-      g_free (userdata);
-      fpi_device_enroll_complete (device, NULL,
-                                  fpi_device_error_new (FP_DEVICE_ERROR_DATA_INVALID));
-      return;
-    }
   user_id_len = MIN (ELAN_MAX_USER_ID_LEN, user_id_len);
 
   uid = g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
@@ -1233,7 +851,7 @@ elanmoc_delete_cb (FpiDeviceElanmoc *self,
       fpi_ssm_mark_failed (self->task_ssm, error);
       return;
     }
-  if (length_in < 2 || buffer_in[0] != 0x40 || buffer_in[1] != 0x00)
+  if (buffer_in[0] != 0x40 && buffer_in[1] != 0x00)
     {
       fpi_ssm_mark_failed (self->task_ssm,
                            fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
@@ -1257,122 +875,9 @@ elan_delete_run_state (FpiSsm *ssm, FpDevice *dev)
     case DELETE_SEND_CMD:
       cmd_buf = elanmoc_compose_cmd (&elanmoc_delete_cmd);
       memcpy (cmd_buf + 3, data, ELAN_USERDATE_SIZE);
-      elanmoc_get_cmd (dev, cmd_buf, elanmoc_delete_cmd.cmd_len,
-                       elanmoc_delete_cmd.resp_len, 0,
-                       elanmoc_delete_cb);
+      elanmoc_get_cmd (dev, cmd_buf, elanmoc_delete_cmd.cmd_len, elanmoc_delete_cmd.resp_len, 0, elanmoc_delete_cb);
       break;
     }
-}
-
-enum legacy_delete_states {
-  LEGACY_DELETE_COUNT_BEFORE,
-  LEGACY_DELETE_SEND,
-  LEGACY_DELETE_COUNT_AFTER,
-  LEGACY_DELETE_NUM_STATES,
-};
-
-typedef struct
-{
-  guint8 uid[ELAN_LEGACY_UID_MAX];
-  gsize uid_len;
-  guint count_before;
-} LegacyDeleteData;
-
-static void
-elanmoc_legacy_delete_count_cb (FpiDeviceElanmoc *self,
-                                uint8_t *buffer, gsize length, GError *error)
-{
-  FpiSsm *ssm = self->task_ssm;
-  LegacyDeleteData *data = fpi_ssm_get_data (ssm);
-  if (error)
-    { fpi_ssm_mark_failed (ssm, error); return; }
-  if (length != 2 || buffer[0] != 0x40 || buffer[1] > 10)
-    { fpi_ssm_mark_failed (ssm, fpi_device_error_new (FP_DEVICE_ERROR_PROTO)); return; }
-  if (fpi_ssm_get_cur_state (ssm) == LEGACY_DELETE_COUNT_BEFORE)
-    {
-      data->count_before = buffer[1];
-      if (data->count_before == 0)
-        { fpi_ssm_mark_failed (ssm, fpi_device_error_new (FP_DEVICE_ERROR_DATA_NOT_FOUND)); return; }
-      fpi_ssm_next_state (ssm);
-      return;
-    }
-  if (buffer[1] + 1 != data->count_before)
-    {
-      fpi_ssm_mark_failed (ssm, fpi_device_error_new_msg (
-        FP_DEVICE_ERROR_PROTO, "Deletion did not decrease the active count by one"));
-      return;
-    }
-  fpi_device_delete_complete (FP_DEVICE (self), NULL);
-  fpi_ssm_mark_completed (ssm);
-}
-
-static void
-elanmoc_legacy_delete_ack_cb (FpiDeviceElanmoc *self,
-                              uint8_t *buffer, gsize length, GError *error)
-{
-  if (error)
-    { fpi_ssm_mark_failed (self->task_ssm, error); return; }
-  if (length != 2 || buffer[0] != 0x40 || buffer[1] != 0)
-    {
-      fpi_ssm_mark_failed (self->task_ssm, fpi_device_error_new (
-        length == 2 && buffer[0] == 0x40 && buffer[1] == 0xfe ?
-        FP_DEVICE_ERROR_DATA_NOT_FOUND : FP_DEVICE_ERROR_PROTO));
-      return;
-    }
-  fpi_ssm_next_state (self->task_ssm);
-}
-
-static void
-elanmoc_legacy_delete_run_state (FpiSsm *ssm, FpDevice *device)
-{
-  LegacyDeleteData *data = fpi_ssm_get_data (ssm);
-  switch (fpi_ssm_get_cur_state (ssm))
-    {
-    case LEGACY_DELETE_COUNT_BEFORE:
-    case LEGACY_DELETE_COUNT_AFTER:
-      elanmoc_get_cmd (device, elanmoc_compose_cmd (&enrolled_number_cmd),
-                       enrolled_number_cmd.cmd_len, enrolled_number_cmd.resp_len,
-                       FALSE, elanmoc_legacy_delete_count_cb);
-      break;
-    case LEGACY_DELETE_SEND:
-      {
-        guint8 *cmd = g_malloc0 (ELAN_LEGACY_DELETE_SIZE);
-        if (elan_legacy_build_identity (0x13, data->uid, data->uid_len, cmd) < 0)
-          {
-            g_free (cmd);
-            fpi_ssm_mark_failed (ssm, fpi_device_error_new (FP_DEVICE_ERROR_DATA_INVALID));
-            return;
-          }
-        elanmoc_get_cmd (device, cmd, ELAN_LEGACY_DELETE_SIZE, 2, FALSE,
-                         elanmoc_legacy_delete_ack_cb);
-        break;
-      }
-    }
-}
-
-static void
-elanmoc_legacy_delete_start (FpDevice *device, GVariant *print_data)
-{
-  FpiDeviceElanmoc *self = FPI_DEVICE_ELANMOC (device);
-  g_autoptr(GVariant) uid_variant = NULL;
-  guint8 first, second;
-  gsize uid_len;
-  g_variant_get (print_data, "(yy@ay)", &first, &second, &uid_variant);
-  const guint8 *uid = g_variant_get_fixed_array (uid_variant, &uid_len, 1);
-  guint8 frame[ELAN_LEGACY_DELETE_SIZE];
-  if (first != 0 || second != 0 ||
-      elan_legacy_build_identity (0x13, uid, uid_len, frame) < 0)
-    {
-      fpi_device_delete_complete (device, fpi_device_error_new (FP_DEVICE_ERROR_DATA_INVALID));
-      return;
-    }
-  LegacyDeleteData *data = g_new0 (LegacyDeleteData, 1);
-  memcpy (data->uid, uid, uid_len);
-  data->uid_len = uid_len;
-  self->task_ssm = fpi_ssm_new (device, elanmoc_legacy_delete_run_state,
-                                LEGACY_DELETE_NUM_STATES);
-  fpi_ssm_set_data (self->task_ssm, data, g_free);
-  fpi_ssm_start (self->task_ssm, task_ssm_done);
 }
 
 static void
@@ -1390,16 +895,10 @@ elanmoc_delete_print (FpDevice *device)
   fpi_device_get_delete_data (device, &print);
   g_object_get (print, "fpi-data", &data, NULL);
 
-  if (!data || !g_variant_check_format_string (data, "(yy@ay)", FALSE))
+  if (!g_variant_check_format_string (data, "(yy@ay)", FALSE))
     {
       fpi_device_delete_complete (device,
                                   fpi_device_error_new (FP_DEVICE_ERROR_DATA_INVALID));
-      return;
-    }
-
-  if (g_usb_device_get_pid (fpi_device_get_usb_device (device)) == 0x0c5e)
-    {
-      elanmoc_legacy_delete_start (device, data);
       return;
     }
 
@@ -1440,7 +939,6 @@ task_ssm_init_done (FpiSsm *ssm, FpDevice *dev, GError *error)
 {
   FpiDeviceElanmoc *self = FPI_DEVICE_ELANMOC (dev);
 
-  self->task_ssm = NULL;
   if (error)
     g_usb_device_release_interface (fpi_device_get_usb_device (dev),
                                     0, 0, NULL);
@@ -1460,23 +958,8 @@ elanmoc_cmd_ver_cb (FpiDeviceElanmoc *self,
       return;
     }
 
-  if (length_in != 2)
-    {
-      fpi_ssm_mark_failed (self->task_ssm, fpi_device_error_new_msg (
-        FP_DEVICE_ERROR_PROTO, "Malformed ELAN elanmoc_cmd_ver_cb reply (%zu bytes)", length_in));
-      return;
-    }
-
   self->fw_ver = (buffer_in[0] << 8 | buffer_in[1]);
   fp_info ("elanmoc  FW Version %x ", self->fw_ver);
-  if (g_usb_device_get_pid (fpi_device_get_usb_device (FP_DEVICE (self))) == 0x0c5e &&
-      self->fw_ver != 0x3014)
-    {
-      fpi_ssm_mark_failed (self->task_ssm, fpi_device_error_new_msg (
-        FP_DEVICE_ERROR_NOT_SUPPORTED, "Legacy storage protocol not validated for firmware %04x",
-        self->fw_ver));
-      return;
-    }
   fpi_ssm_next_state (self->task_ssm);
 }
 
@@ -1492,22 +975,8 @@ elanmoc_cmd_dim_cb (FpiDeviceElanmoc *self,
       return;
     }
 
-  if (length_in != 4)
-    {
-      fpi_ssm_mark_failed (self->task_ssm, fpi_device_error_new_msg (
-        FP_DEVICE_ERROR_PROTO, "Malformed ELAN elanmoc_cmd_dim_cb reply (%zu bytes)", length_in));
-      return;
-    }
-
   self->x_trace = buffer_in[0];
   self->y_trace = buffer_in[2];
-  if (g_usb_device_get_pid (fpi_device_get_usb_device (FP_DEVICE (self))) == 0x0c5e &&
-      memcmp (buffer_in, "\x4f\x00\x4f\x00", 4) != 0)
-    {
-      fpi_ssm_mark_failed (self->task_ssm, fpi_device_error_new_msg (
-        FP_DEVICE_ERROR_NOT_SUPPORTED, "Unvalidated legacy sensor dimensions"));
-      return;
-    }
   fp_info ("elanmoc last_read DIM 0x%.2X(%d) 0x%.2X(%d)", self->x_trace, self->x_trace,
            self->y_trace, self->y_trace);
   fpi_ssm_next_state (self->task_ssm);
@@ -1527,13 +996,6 @@ elanmoc_get_status_cb (FpiDeviceElanmoc *self,
       return;
     }
 
-  if (length_in != 2 || buffer_in[0] != 0x40)
-    {
-      fpi_ssm_mark_failed (self->task_ssm, fpi_device_error_new_msg (
-        FP_DEVICE_ERROR_PROTO, "Malformed ELAN elanmoc_get_status_cb reply (%zu bytes)", length_in));
-      return;
-    }
-
   if (buffer_in[1] != 0x03 && self->cmd_retry_cnt != 0)
     {
       self->cmd_retry_cnt--;
@@ -1542,7 +1004,7 @@ elanmoc_get_status_cb (FpiDeviceElanmoc *self,
     }
   else
     {
-      if (buffer_in[1] != 0x03)
+      if(self->cmd_retry_cnt == 0)
         {
           fpi_ssm_mark_failed (self->task_ssm,
                                fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
@@ -1592,12 +1054,14 @@ dev_init_handler (FpiSsm *ssm, FpDevice *dev)
 }
 
 static void
-elanmoc_open_after_reset (FpDevice *device,
-                          gpointer  user_data)
+elanmoc_open (FpDevice *device)
 {
   FpiDeviceElanmoc *self = FPI_DEVICE_ELANMOC (device);
   GError *error = NULL;
   gint productid = 0;
+
+  if (!g_usb_device_reset (fpi_device_get_usb_device (device), &error))
+    goto error;
 
   if (!g_usb_device_claim_interface (fpi_device_get_usb_device (device), 0, 0, &error))
     goto error;
@@ -1633,42 +1097,13 @@ error:
 }
 
 static void
-elanmoc_open (FpDevice *device)
-{
-  GError *error = NULL;
-  guint16 pid;
-
-  if (!g_usb_device_reset (fpi_device_get_usb_device (device), &error))
-    {
-      fpi_device_open_complete (device, error);
-      return;
-    }
-
-  pid = g_usb_device_get_pid (fpi_device_get_usb_device (device));
-
-  if (pid == 0x0c5e)
-    {
-      fp_info ("elanmoc 04f3:0c5e: waiting for firmware after USB reset");
-      fpi_device_add_timeout (device, ELAN_LEGACY_RESET_DELAY_MS,
-                              elanmoc_open_after_reset,
-                              NULL, NULL);
-      return;
-    }
-
-  elanmoc_open_after_reset (device, NULL);
-}
-
-static void
 task_ssm_exit_done (FpiSsm *ssm, FpDevice *dev, GError *error)
 {
   FpiDeviceElanmoc *self = FPI_DEVICE_ELANMOC (dev);
-  g_autoptr(GError) release_error = NULL;
 
+  g_usb_device_release_interface (fpi_device_get_usb_device (FP_DEVICE (self)), 0, 0, &error);
+  fpi_device_close_complete (FP_DEVICE (self), error);
   self->task_ssm = NULL;
-  /* error is already set: never reuse it as an out-parameter. */
-  g_usb_device_release_interface (fpi_device_get_usb_device (dev), 0, 0,
-                                  &release_error);
-  fpi_device_close_complete (dev, error ? error : g_steal_pointer (&release_error));
 }
 
 static void
@@ -1696,14 +1131,6 @@ elanmoc_close (FpDevice *device)
 }
 
 static void
-elanmoc_probe (FpDevice *device)
-{
-  if (g_usb_device_get_pid (fpi_device_get_usb_device (device)) == 0x0c5e)
-    fpi_device_update_features (device, FP_DEVICE_FEATURE_STORAGE_LIST, 0);
-  fpi_device_probe_complete (device, NULL, NULL, NULL);
-}
-
-static void
 fpi_device_elanmoc_init (FpiDeviceElanmoc *self)
 {
   G_DEBUG_HERE ();
@@ -1723,10 +1150,8 @@ fpi_device_elanmoc_class_init (FpiDeviceElanmocClass *klass)
   dev_class->nr_enroll_stages = ELAN_MOC_ENROLL_TIMES;
   dev_class->temp_hot_seconds = -1;
 
-  dev_class->probe = elanmoc_probe;
   dev_class->open = elanmoc_open;
   dev_class->close = elanmoc_close;
-  dev_class->verify = elanmoc_identify;
   dev_class->enroll = elanmoc_enroll;
   dev_class->identify = elanmoc_identify;
   dev_class->delete = elanmoc_delete_print;

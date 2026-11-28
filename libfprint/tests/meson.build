@@ -470,43 +470,6 @@ if valgrind.found() and libfprint_sanitizers.length() == 0
         ])
 endif
 
-# Legacy ELAN API tests use synthetic GUsb devices, not physical USB.
-# JSON emulation requires GUsb 0.4; sanitizers must also be available.
-if 'elanmoc' in supported_drivers and gusb_dep.version().version_compare('>= 0.4.0')
-    legacy_json_dep = dependency('json-glib-1.0', required: false)
-    legacy_sanitizers = '-fsanitize=address,undefined'
-    if legacy_json_dep.found() and cc.has_argument(legacy_sanitizers) and cc.has_link_argument(legacy_sanitizers)
-        elanmoc_legacy_api_test = executable('test-elanmoc-legacy-api',
-            sources: ['test-elanmoc-legacy-api.c', '../libfprint/drivers/elanmoc/elanmoc.c'],
-            dependencies: [libfprint_private_dep, legacy_json_dep],
-            c_args: [legacy_sanitizers, '-g'],
-            link_args: [legacy_sanitizers])
-        elanmoc_security_test = executable('test-elanmoc-security',
-            sources: ['test-elanmoc-security.c'],
-            dependencies: [libfprint_private_dep, legacy_json_dep],
-            c_args: [legacy_sanitizers, '-g'],
-            link_args: [legacy_sanitizers])
-        foreach scenario : [
-            'normal', 'info64', 'info-rejected', 'short-info',
-            'commit-refused', 'short-commit-out', 'delete-refused', 'delete-no-effect',
-            'wrong-fw', 'wrong-dim', 'short-mode', 'bad-count',
-            'ready-last', 'long-user', 'wrong-uid', 'foreign-info',
-            'bad-date', 'bad-utf8', 'long-info-uid', 'nul-info-uid',
-            'empty-info', 'abort-failed', 'short-delete-out', 'real-cancel',
-            'close-out-error', 'stress',
-        ]
-            test('elanmoc-legacy-api-' + scenario, elanmoc_legacy_api_test,
-                args: [scenario],
-                env: ['ASAN_OPTIONS=detect_leaks=0', 'G_DEBUG=fatal-warnings'],
-                suite: ['unit-tests', 'elanmoc-legacy'], timeout: 30)
-        endforeach
-        foreach scenario : ['modern-short', 'modern-date', 'all']
-            test('elanmoc-security-' + scenario, elanmoc_security_test,
-                args: [scenario],
-                env: ['ASAN_OPTIONS=detect_leaks=0', 'G_DEBUG=fatal-warnings'],
-                suite: ['unit-tests', 'elanmoc-security'], timeout: 60)
-        endforeach
-    else
-        warning('Legacy ELAN API tests need JSON-GLib and ASan/UBSan support')
-    endif
+if 'elanmoc_legacy' in drivers
+    subdir('elanmoc_legacy')
 endif

@@ -136,6 +136,7 @@ drivers_info = {
     'synaptics': {},
     'elan': { 'endian_dependent': true },
     'elanmoc': {},
+    'elanmoc_legacy': {},
     'uru4000': { 'helper': ['openssl'] },
     'upektc': {},
     'upeksonly': {},
@@ -330,6 +331,9 @@ if get_option('gtk-examples')
 endif
 
 subdir('data')
+if 'elanmoc_legacy' in drivers
+    subdir('tools')
+endif
 subdir('tests')
 
 subdir('examples')

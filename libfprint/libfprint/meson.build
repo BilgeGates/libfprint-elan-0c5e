@@ -121,6 +121,8 @@ driver_sources = {
     'vfs0050' : files('drivers/vfs0050.c'),
     'elan' : files('drivers/elan.c'),
     'elanmoc' : files('drivers/elanmoc/elanmoc.c'),
+    'elanmoc_legacy' : files('drivers/elanmoc_legacy/elanmoc_legacy.c',
+                             'drivers/elanmoc_legacy/elanmoc_legacy_proto.c'),
     'elanspi' : files('drivers/elanspi.c'),
     'nb1010' : files('drivers/nb1010.c'),
     'virtual_image' : files('drivers/virtual-image.c'),
