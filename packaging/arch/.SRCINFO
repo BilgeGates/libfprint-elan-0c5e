@@ -1,8 +1,10 @@
 pkgbase = libfprint-elan-0c5e
-	pkgdesc = Community libfprint adaptation for ELAN 04f3:0c5e firmware 3014 (elanmoc only)
+	pkgdesc = libfprint with the elanmoc_legacy driver for ELAN 04f3:0c5e (firmware 3014)
 	pkgver = 1.94.100
-	pkgrel = 6
+	pkgrel = 8
 	epoch = 1
+	url = https://github.com/BilgeGates/libfprint-elan-0c5e
+	install = libfprint-elan-0c5e.install
 	arch = x86_64
 	license = LGPL-2.1-or-later
 	makedepends = glib2-devel
@@ -19,8 +21,7 @@ pkgbase = libfprint-elan-0c5e
 	provides = libfprint-2.so
 	conflicts = libfprint
 	options = !debug
-	options = !lto
 	source = libfprint-elan-source.tar.gz
-	sha256sums = adb3cd92366794c3bc54dfbf753b5e3d8e42ae81fee3e4e4314879eb8371c826
+	sha256sums = 861a41b2d4e7fc2c11e6b7c695eea403567e5edb3b41ad3cf347032e8ea1d4c8
 
 pkgname = libfprint-elan-0c5e

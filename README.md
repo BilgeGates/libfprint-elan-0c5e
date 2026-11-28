@@ -1,10 +1,13 @@
 # libfprint-elan-0c5e
 
-Community libfprint support for **ELAN USB `04f3:0c5e`, firmware `3014`**, tested on an **HP ProBook 450 G8 running Arch Linux**.
+libfprint driver for the **ELAN USB `04f3:0c5e` fingerprint sensor, firmware
+`3014`**, tested on an **HP ProBook 450 G8 running Arch Linux**.
 
-**Version 0.1.2.** This is a userspace driver adaptation built on libfprint, not an official HP or upstream libfprint release. Biometric matching runs in the sensor's firmware. No Windows driver binary is required at runtime.
+**Version 0.2.0.** A community driver built on libfprint, not an official HP or
+upstream libfprint release. Matching runs in the sensor's firmware; no Windows
+driver is needed.
 
-[Build](docs/BUILDING.md) · [Install](docs/INSTALLATION.md) · [Test results](docs/TESTING.md) · [Protocol](docs/PROTOCOL.md) · [Security audit](docs/SECURITY-AUDIT.md)
+[Build](docs/BUILDING.md) · [Install](docs/INSTALLATION.md) · [Architecture](docs/ARCHITECTURE.md) · [Test results](docs/TESTING.md) · [Protocol](docs/PROTOCOL.md) · [Security audit](docs/SECURITY-AUDIT.md)
 
 ## Compatibility
 
@@ -13,40 +16,50 @@ Community libfprint support for **ELAN USB `04f3:0c5e`, firmware `3014`**, teste
 | Laptop | HP ProBook 450 G8 |
 | Sensor | USB `04f3:0c5e`, firmware `3014`, 79×79 |
 | System | Arch Linux x86_64 |
-| Integration | libfprint 1.94.100, fprintd 1.94.5-2, KDE Plasma |
-| Hardware behavior | Enrollment, positive/negative verification, cancellation recovery, exact deletion, reenrollment and reopening |
-| Desktop behavior | KDE enrollment/deletion and fingerprint screen unlock after reboot/password login, reported by the hardware tester |
+| Integration | libfprint 1.94.100, fprintd 1.94.5, KDE Plasma |
 
-Check `lsusb -d 04f3:0c5e` before installing. Laptop model names alone do not establish compatibility. Other hardware/firmware, suspend/resume and Debian/Ubuntu/Fedora runtime are unverified. The source is portable Linux userspace code; the supplied package recipe is for Arch Linux only.
+Check `lsusb -d 04f3:0c5e` before installing. Other hardware, firmware and
+distributions are untested. The package replaces the distribution's libfprint
+and contains only this driver.
 
-The default build selects only `elanmoc` and replaces the distribution's libfprint library. Other driver families are not included in that build.
+## What it does
 
-## Driver behavior
+- Initializes firmware 3014 after a USB reset and checks firmware and sensor size.
+- Enrolls in nine stages, verifies and identifies, and deletes one print by its
+  identity. A match counts only if the identity read back from the sensor equals
+  the requested print.
+- Aborts the scan on cancellation and on system suspend; after wake-up it
+  initializes the sensor again and continues a waiting verification, so the lock
+  screen keeps working.
+- Supports storage delete and clear, so fprintd removes fingers from the sensor
+  too. On a system without stored prints fprintd clears the sensor before the
+  first enrollment, which also erases Windows fingerprints on a dual-boot
+  machine.
+- Discards stale replies the sensor leaves behind before each scan.
 
-- Initializes the legacy firmware after USB reset, with firmware/dimension checks.
-- Reads the identity returned after a sensor match and compares the exact Linux identity with the host reference.
-- Uses fprintd's host references rather than unreliable cold storage enumeration.
-- Bounds commit/delete frames and validates deletion acknowledgment and active-count change.
-- Aborts capture before completing cancellation and rejects malformed replies.
-- Provides offline tests using the real driver and public API with synthetic USB data.
+The driver is `elanmoc_legacy`; the upstream `elanmoc` driver is untouched.
+One fix in the libfprint core lets a device close while the system is
+suspended. See [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-See the [implementation map](docs/IMPLEMENTATION.md) and the complete [patch against the pinned upstream base](patches/0001-elan-0c5e-fw3014.patch).
+## Upgrading from 0.1.x
+
+fprintd stores records per driver name. The Arch package moves existing records
+to the new driver name on upgrade and keeps the old files; no new enrollment is
+needed. See [INSTALLATION.md](docs/INSTALLATION.md#upgrading-from-01x).
 
 ## Build and test
 
-Install the development dependencies listed in [BUILDING.md](docs/BUILDING.md), then run:
-
 ```sh
 sha256sum --check checksums.sha256
-./tools/build.sh
 ./tools/test.sh
+./tools/test.sh --sanitize
 ```
 
-These commands use synthetic test data and do not install packages, access the physical sensor or change authentication policy. Complete tests require the documented GUsb/JSON-GLib and sanitizer dependencies.
+These use synthetic USB data only: they install nothing, never open the sensor
+and change no authentication settings. Requirements are in
+[BUILDING.md](docs/BUILDING.md).
 
 ## Arch Linux package
-
-Generate the pinned source archive, then build as an ordinary user:
 
 ```sh
 ./tools/export-arch-source.py
@@ -54,30 +67,25 @@ cd packaging/arch
 makepkg
 ```
 
-The archive is generated locally to keep duplicate compressed source out of Git. A matching archive is also available as a release asset. The recipe builds `libfprint-elan-0c5e 1:1.94.100-6`; the project release version is `0.1.2`.
-
-Installation and enrollment are separate steps in [INSTALLATION.md](docs/INSTALLATION.md). No prebuilt binary, PAM modification, sensor-clear operation or automatic enrollment is included.
-
-## Validation and security
-
-The offline audit passed 26 API scenarios, three parser tests including 300,608 deterministic mutation cases, sanitizer/leak checks with detector controls, and a Clang driver analysis pass. Reproduce full instrumentation outside a ptrace/debugger sandbox with:
-
-```sh
-./tools/audit-security.py
-```
-
-The original hardware lifecycle and later user confirmation of the updated driver are recorded separately in [TESTING.md](docs/TESTING.md). Stable denotes this project's release status for the tested target; it does not establish universal compatibility or independent security certification. The [audit report](docs/SECURITY-AUDIT.md) explains coverage and remaining limits.
+This builds `libfprint-elan-0c5e 1:1.94.100-8`. Installation and enrollment are
+described in [INSTALLATION.md](docs/INSTALLATION.md). The package does not
+change PAM, clear the sensor or enroll anything.
 
 ## Enrollment and login
 
-Enroll through KDE's user settings or `fprintd-enroll -f right-index-finger`. Retain your account password. The driver does not install authentication policies or clear existing sensor records.
-
-On the tested system, initial SDDM login uses the password while KDE screen unlock uses a separate fingerprint PAM service. This is system policy, not a driver-enforced first-unlock rule. See [LOGIN.md](docs/LOGIN.md).
+Enroll in KDE's user settings or with `fprintd-enroll -f right-index-finger`, and
+keep your password. Which login screens accept a fingerprint is decided by PAM,
+not by the driver; see [LOGIN.md](docs/LOGIN.md).
 
 ## Contributing
 
-Use the issue templates for sanitized bug reports and hardware results. Do not attach private fingerprint references, identity strings or real USB recordings. See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+Use the issue templates. Do not attach fingerprint records, `FP1-` identity
+strings or USB recordings. See [CONTRIBUTING.md](CONTRIBUTING.md) and
+[SECURITY.md](SECURITY.md).
 
-## License and attribution
+## License
 
-Based on [libfprint](https://gitlab.freedesktop.org/libfprint/libfprint), commit `6f9479c3d55f847c1b3769f28ceb99227f9858cf`, with prior community work credited in [NOTICE.md](NOTICE.md). Original notices are preserved. Local LGPL-2.1-or-later modifications follow those terms; upstream files retain their file-level licenses. See [COPYING](COPYING).
+Based on [libfprint](https://gitlab.freedesktop.org/libfprint/libfprint) commit
+`6f9479c3d55f847c1b3769f28ceb99227f9858cf`; earlier community work is credited
+in [NOTICE.md](NOTICE.md). New files are LGPL-2.1-or-later, upstream files keep
+their own notices. See [COPYING](COPYING).

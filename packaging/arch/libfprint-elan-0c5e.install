@@ -1,0 +1,9 @@
+# Releases up to 1:1.94.100-7 stored prints under the "elanmoc" driver name.
+post_upgrade() {
+  if (( $(vercmp "$2" 1:1.94.100-8) < 0 )); then
+    echo ':: Moving fingerprint records to the elanmoc_legacy driver (old files are kept)'
+    /usr/lib/libfprint/elanmoc-legacy-migrate ||
+      echo ':: Migration incomplete; see docs/INSTALLATION.md in the project repository'
+  fi
+  echo ':: Restart fprintd to load the new library: systemctl restart fprintd.service'
+}

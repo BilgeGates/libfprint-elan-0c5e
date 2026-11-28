@@ -1,53 +1,80 @@
-# Local source security audit — 2026-10-28
+# Local source security audit — 2026-11-28 (0.2.0)
 
-Scope: the bundled ELAN driver, matched identity parsing, enrollment/deletion framing, async ownership/cancellation/close paths, synthetic test fixtures and source-delivery tools. Performed locally by the project. This is not an independent security assessment, penetration-test certificate, CVE assignment or a claim that every vulnerability is absent.
-
-The real sensor was not exercised by this offline audit. The audited source builds Arch recipe `1:1.94.100-4`. Earlier instrumented physical lifecycle results used revision 2; the hardware tester later confirmed the updated driver works before the 0.1.0 stable release. That confirmation is separate from the offline audit.
+Scope: the `elanmoc_legacy` driver and protocol module, the two core patches,
+the migration tool and the test harness. The audit was done by the project on
+synthetic USB data only. It is not an independent assessment or certification,
+and does not claim that no vulnerability remains. The earlier 0.1.0 audit
+covered the previous `elanmoc` adaptation, which this release replaces.
 
 ## Trust model
 
-- Biometric comparison takes place in the real sensor firmware; libfprint must compare the actual matched Linux identity with the requested host reference.
-- USB replies and stored metadata are treated as untrusted for bounds/type/format handling.
-- A compromised host/root account or malicious replacement sensor is outside the authentication guarantee. The legacy protocol does not provide cryptographic sensor attestation or make its FP1 identity a secret. This audit does not measure firmware liveness/spoof resistance.
-- No vendor DLL, decompiled proprietary function, private print reference or actual biometric recording is included in the source release.
+- Matching happens in the sensor firmware. The driver accepts a match only if
+  the identity read back for the matched slot equals the requested print.
+- Every USB reply is untrusted: reads have a fixed maximum length, and length,
+  header, status and identity fields are checked before use.
+- Stored prints are untrusted too. Delete checks the data format, reserved
+  bytes and `FP1-` identity before any USB traffic. Verification compares the
+  complete stored data with the identity read from the sensor.
+- Out of scope: a compromised root account, a malicious replacement sensor or
+  firmware, spoofing and liveness, PAM policy. The legacy protocol has no
+  sensor attestation, and the `FP1-` identity is not a secret.
 
-## Reproduced findings and fixes
+## Findings since 0.1.2
 
-| Finding | Evidence before fix | Change and result |
+| Finding | Effect | Change |
 | --- | --- | --- |
-| Close-error cleanup passed an already populated GError as an output parameter | Injected abort/close OUT failure caused a libgusb critical and exit 134 under fatal-warnings | Release into a separate owned GError; preserve the original transport error; clear task state. The same fault now returns the expected error without a critical or reported leak |
-| Modern ELAN identity parser read fields before checking the supplied length | ASan reported a one-byte heap-buffer-overflow for an exact-sized one-byte `43` frame | Check minimum size before reads; check listing frame length too. This parser is the non-0c5e branch; the legacy parser already checked its 64/71-byte frame sizes |
-| Malformed FP1 metadata could enter the core date parser | A synthetic invalid calendar date triggered a GLib critical under fatal-warnings in the modern path | Share bounded FP1 field validation across legacy and modern Linux identity parsing; reject invalid dates, finger/random fields, embedded NUL and invalid UTF-8 before metadata conversion |
-| READY succeeded on the last permitted response but was rejected because retry count was zero | A synthetic sequence exhausted all busy replies and then returned READY; old open asserted failure | Decide success from the READY byte, not the remaining retry count. Last-attempt READY passes |
-| Test fixture retained the synthetic GUsb object graph | LSan reported 925 bytes in 19 allocations on the original API fixture | Own the returned device array and explicitly dispose the synthetic context, matching upstream FpContext's cleanup pattern. This finding concerns the fixture that bypassed FpContext, not proof of a per-login production leak |
+| Possible stale scan replies | A result left on endpoint 84 by an aborted scan would be read as the result of the next scan. Not captured in a USB log | Drain endpoint 84 before every scan; fail if it does not empty |
+| No suspend support | Suspend during a scan failed; with the core issue below fprintd could keep the device claimed | Abort and park the scan on suspend, restart on resume |
+| Close refused while suspended (core) | `fp_device_close()` returned `BUSY` during suspend and fprintd could not release the device | Defer the close until resume |
+| Sensor state lost after suspend and after clear | Scans never reported a finger; a waiting lock screen could not be unlocked by fingerprint | Initialize the sensor again (reset, wait, handshake) |
+| Removed fingers stayed on the sensor | Without storage clear, libfprint did not report the storage feature, so fprintd never deleted sensor prints | Add clear storage; fprintd now deletes on the sensor |
 
-Normal matching still requires both a sensor match and exact host identity equality. Valid-but-different FP1 identities and foreign records were tested as negative results. No wipe-all, cold enumeration, authentication shortcut or recovery fallback was added.
+The failure after suspend was seen on hardware with 0.1.2; see
+[TESTING.md](TESTING.md). The missing suspend support and the core issue were
+then found in the code, the lost sensor state and the missing storage feature
+during the 0.2.0 hardware tests.
+Mutation testing also showed that no test covered the reserved-byte check on
+delete; the check was correct, and a test now covers it.
 
 ## Validation
 
-- The leak detector was checked with an intentional 37-byte leak (detected with the expected failing exit) and a clean control (exit 0). Its ptrace failure was distinguished from a real leak report. No leak suppressions were used.
-- The entire audit library build used ASan/UBSan, in addition to instrumented real-driver test executables.
-- 26 full public-API synthetic scenarios passed with ASan/UBSan/LSan and fatal GLib warnings. These include wrong firmware/dimensions, short mode replies, invalid counts, retry boundary, oversized host identity, different/foreign identities, malformed identity fields, repeated empty INFO, failed abort, truncated delete OUT, genuine GCancellable cancellation and failed close OUT.
-- Stress includes 100 extra enroll/delete cycles and 1,000 matching operations in one process, followed by ordinary finalization and leak detection.
-- Actual legacy and modern parser functions received 300,608 deterministic mutation cases with exact-sized allocations: length/fill patterns, every byte value at every position of accepted legacy frame lengths, and fixed-seed mutations around well-formed legacy/modern records. Two additional regressions cover the original short frame and invalid modern date.
-- Clang 23.1.4 static analysis (core/unix/security checkers) of the driver translation unit reported no diagnostics. This does not imply whole-program coverage.
-- Read-only inspection of the normal Arch package ELF found a non-executable stack, GNU_RELRO with BIND_NOW, stack-protector import and no RPATH/RUNPATH/TEXTREL. The normal runtime library does not depend on ASan/UBSan or TOD. These mitigations are not a security proof.
-- Standard focused tests, three upstream core suites, source packaging and pinned-base patch reproduction are summarized in [TESTING.md](TESTING.md).
+- Whole build with ASan and UBSan; all suites pass with LeakSanitizer enabled.
+  A deliberate 37-byte leak is detected first. No suppressions are used.
+- `gcc -fanalyzer` and the Clang static analyzer on the driver, protocol module
+  and `fp-device.c` with the project's compile flags: no diagnostics.
+- Every byte of 64- and 71-byte INFO replies is set to every value, every
+  status value 0–255 is parsed, and every reply length is tried.
+- Mutation testing of driver, protocol and core; see [TESTING.md](TESTING.md).
+- Identity frames are bounded at compile time: the longest accepted identity
+  (57 bytes) fits the shortest accepted INFO reply.
 
-## Why there is a two-second wait
+## Migration tool
 
-`ELAN_LEGACY_RESET_DELAY_MS` is a conservative initialization delay after USB reset, before claiming/initializing firmware 3014. It is asynchronous, using the libfprint timeout mechanism rather than a blocking sleep. It applies at each device open, not to every scan on an already open device.
+`elanmoc-legacy-migrate` runs as root from the package scriptlet. It reads only
+`<storage>/<user>/elanmoc/<device>/<finger>`, accepts only on-sensor prints with
+an `FP1-` identity and zero reserved bytes, never deletes or overwrites a file,
+and writes new files atomically with mode 0600. Files are parsed with
+libfprint's `fp_print_deserialize()`.
 
-It is not a security/password rule, not a documented minimum from the vendor, and not a measured optimum. Historical successful bring-up also used a 1.5-second wait. The later two-second value left a margin; it should not be described as hardware-mandated. No physical reset-timing sweep was performed during this offline audit, so it remains unchanged.
+## Two-second reset delay
 
-Synthetic ordinary opens measured approximately 2.05 seconds, dominated by that explicit wait. Those numbers are emulator/process timings, not real fingerprint-recognition latency. The existing READY retry count is bounded (500 retries) but is not an overall startup wall-clock deadline; normal USB command timeout is five seconds and capture reads wait for caller cancellation. Worst-case physical startup/retry/suspend timing remains unmeasured.
+`ELAN_LEGACY_RESET_DELAY_MS` is a conservative wait after USB reset at each
+open. It is not a security rule and not a measured minimum. It runs as a
+libfprint timeout, not a blocking sleep.
 
 ## Remaining limits
 
-No physical operations were performed during this audit. Later hardware confirmation does not repeat every injected fault case. Suspend/resume, reset timing minimization, repeated real lifecycle stress, other hardware/firmware and non-Arch runtime remain unverified. This audit does not cover every libfprint driver, every third-party dependency/CVE, the operating system's PAM policy, malicious sensor firmware, biometric false-accept rates or liveness attacks. Sanitizers observe executed cases, and LSan does not prove the absence of every possible lifetime/resource leak.
+Hardware results for 0.2.0 are recorded separately. If an enrollment is
+cancelled while the final commit is in flight (a few milliseconds), the sensor
+may keep the print while fprintd reports the enrollment as cancelled; the record
+is then unused, as in other on-chip libfprint drivers. Sanitizers see only the
+paths the tests execute. Other hardware, firmware and distributions, malicious
+firmware, false-accept rates and liveness are not covered.
 
 ## Reproduce
 
-Run `./tools/test.sh` for the ordinary offline checks. Run `./tools/audit-security.py` in an environment where LSan works for full instrumentation, leak controls and all 29 API/parser cases. It uses synthetic USB only and blocks physical libusb initialization in the tests; it does not require root, install packages or change PAM/templates. If the leak control fails, the audit stops rather than disabling leak detection silently.
+```sh
+./tools/test.sh --sanitize
+```
 
-Source references: [GUsb context disposal](https://github.com/hughsie/libgusb/blob/main/gusb/gusb-context.c), [AddressSanitizer](https://clang.llvm.org/docs/AddressSanitizer.html), [LeakSanitizer](https://clang.llvm.org/docs/LeakSanitizer.html). The bundled libfprint `fp-context.c` already uses explicit GUsb context disposal; the fixture now follows it.
+It needs no root and no sensor, and stops if the leak detector does not work.

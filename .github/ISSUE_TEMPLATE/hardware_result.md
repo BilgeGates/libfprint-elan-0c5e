@@ -22,6 +22,7 @@ Mark PASS / FAIL / NOT TESTED. Do not erase existing records just to complete th
 | Delete a test record while retaining another | |
 | Reenroll the deleted test finger | |
 | Reboot, password login, fingerprint screen unlock | |
-| Suspend/resume verification | |
+| Lock screen waiting, suspend, resume, fingerprint unlock | |
+| Suspend during enrollment, then enroll again | |
 
 Explain which finger was actually used for each positive/negative test. Do not attach personal identities, fingerprint references or raw sensor data.

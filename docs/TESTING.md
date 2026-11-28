@@ -1,64 +1,128 @@
 # Verification record
 
-## Automated checks
+## Automated checks (0.2.0)
 
-| Check | Result on the original development system |
+`./tools/test.sh` builds the library with only `elanmoc_legacy` and runs every
+unit test. `./tools/test.sh --sanitize` runs the same tests with ASan, UBSan and
+LeakSanitizer. No physical USB device is used: `libusb_init` is replaced with a
+hard failure in the driver tests.
+
+| Suite | Tests | Covers |
+| --- | --- | --- |
+| `elanmoc-legacy-proto` | 10 | Every frame, identity bounds and format, all 256 status values, every byte of INFO replies mutated to every value, every reply length |
+| `elanmoc-legacy-open` | 15 | READY retry and exhaustion, wrong firmware/dimensions, refused MODE, invalid COUNT, short replies, transport errors, empty packets, failed USB reset and claim, failed ABORT and failed release on close |
+| `elanmoc-legacy-verify` | 19 | Match, short INFO, no match, other or foreign identity, empty identity, empty sensor, retries, stale replies and a stale flood, transport errors, cancellation (including a failed ABORT and cancel before scan), identify with and without the print in the gallery |
+| `elanmoc-legacy-enroll-delete` | 16 | Enrollment, full storage, refused commit, cancel, identity too long; delete success, not found, unchanged count, empty sensor, foreign print, unknown print format; clear success, refused, prints remaining, transport error, failed initialization after clear |
+| `elanmoc-legacy-suspend` | 12 | Idle, during scan, between steps, failed ABORT, cancel while suspended, suspend after match, device lost on resume, failed initialization after resume, cancel and a second suspend during that initialization, no reset for the next verification, suspend during enrollment |
+| `elanmoc-legacy-migrate` | 5 | Record migration, re-run, foreign record, dry run, conflicting target |
+| `fpi-device` | 120 | Upstream core suite plus three tests for closing a suspended device |
+| `fpi-ssm`, `fpi-assembling` | upstream | Unchanged upstream suites |
+
+### How the driver tests work
+
+The tests run the real driver through the public libfprint API on an emulated
+GUsb device. The harness replaces `g_usb_device_bulk_transfer_async` and checks
+every transfer against a scripted transcript: direction, endpoint, exact bytes,
+timeout and whether it is cancellable. USB reset, interface claim and release
+are scripted steps too, and the 2 s wait between reset and claim is measured.
+An unexpected transfer, a missing one or a leftover step fails the test. All tests run with `G_DEBUG=fatal-warnings`;
+a warning the test does not explicitly expect fails it.
+
+### Evidence that the tests catch errors
+
+- **Mutation testing**: deliberate faults were inserted one at a time and the
+  suites rerun. Driver, first round: 11 of 11 caught (suspend not stopping the
+  scan, no park before the next scan, stale reply accepted, identity comparison
+  removed, no restart on resume, suspend never completed, ABORT not parking, an
+  extra empty packet allowed, delete count check removed, an extra enroll stage,
+  print format not checked). Initialization and clear: 16 of 16 caught (no
+  initialization on resume or after clear, no USB reset, no reset wait, init
+  step always skipped, init flag never cleared, cancel or error during
+  initialization ignored, interface not released, claimed state not tracked,
+  open failure keeping the interface, clear refusal or remaining prints
+  ignored). Three mutants first survived — print format, reset wait and the
+  init flag — and each led to a new test. Protocol: 6 of 7 caught; the remaining
+  mutant was equivalent and its check became a compile-time assertion. Core: the
+  three new tests fail on unpatched upstream code.
+- **Sanitizers**: whole build with `-Db_sanitize=address,undefined`, all suites
+  pass with leak detection on and no reports. A deliberate 37-byte leak is
+  detected first, so a clean run means the detector works.
+- **Static analysis**: `gcc -fanalyzer` and the Clang static analyzer on the
+  driver, protocol module and `fp-device.c` with the project's compile flags:
+  no diagnostics.
+- **Format**: all new and changed files pass libfprint's
+  `scripts/uncrustify.cfg` (uncrustify 0.83).
+- **Package**: `makepkg` build, `check()` (9 of 9 suites) and package for
+  recipe revision 8; this package was used for the hardware tests below.
+
+These checks cover what the tests execute. They do not prove that the driver is
+free of all defects.
+
+## Hardware results
+
+### 0.2.0 (2026-11-28)
+
+HP ProBook 450 G8, Arch Linux, kernel 7.3.4, fprintd 1.94.5, sleep mode s2idle.
+
+| Test | Result |
 | --- | --- |
-| Full libfprint/ELAN build | Passed |
-| Real driver + public API | Baseline 8; Audited source 26 scenarios with ASan/UBSan/LSan |
-| Audited source actual parser mutation tests | 300608 cases + 2 explicit regressions |
-| Audited source repeated API allocation stress | 100 enroll/delete cycles + 1000 verifies, no reported leak |
-| Audited source leak-detector controls | Intentional 37-byte leak detected; clean control passed |
-| Audited source Clang driver static analysis | No diagnostics with core/unix/security checkers |
-| COUNT/FW/DIM callback boundaries | 78,609 cases passed |
-| Identity-frame bounds/opcode allowlist | 798 cases passed |
-| Cancellation/abort helper | 6 scenarios passed |
-| Saved empty-state validator | 8 scenarios passed |
-| Existing fpi-device / fpi-ssm / fpi-assembling | 3 suites passed |
-| Arch makepkg build/check/package | Revision 4 build/check/package passed |
+| Upgrade from revision 7: record migration, then verification without new enrollment | Passed |
+| Suspend with the device idle, then verification | Passed |
+| Verification waiting across suspend (lock screen case), first build without re-initialization | Failed 3 of 3: the sensor answered COUNT and MODE but never reported the finger |
+| Same, with re-initialization on resume | Passed 6 of 6 in two runs of three rounds |
+| Normal verification after each resume | 5 of 6 matched; the one rejection was followed by matches of the same finger |
+| fprintd delete: print removed from the sensor | Passed, COUNT fell by one |
+| fprintd first enrollment: clear storage | Passed: acknowledged after about 0.5 s, COUNT 0 |
+| Enrollment in the same session after clear, without re-initialization | Failed: no finger reported |
+| Enrollment after clear with re-initialization, through the libfprint API and through fprintd | Passed, nine stages and commit |
+| Verification after the new enrollment | 3 of 3 matched after one rejected touch |
 
-Baseline API scenarios: normal 71-byte INFO, 64-byte INFO, rejected INFO, short INFO, refused commit, short commit OUT, refused delete, and acknowledged deletion with unchanged COUNT. These run the real driver and public API. A synthetic GUsb context is constructed without physical initialization; a libusb initialization attempt is a hard test failure. No personal fingerprint input is used. Ordinary tools/test.sh keeps leak detection disabled for ptrace-restricted wrappers. Audited source tools/audit-security.py separately runs full instrumentation and LSan outside those restrictions, after positive/negative detector controls. See SECURITY-AUDIT.md.
+One fprintd enrollment after clear with re-initialization did not react to the
+finger. It followed several interrupted test operations, and it did not repeat
+in the four later enrollments after clear (three through the libfprint API, one
+through fprintd). It is recorded here because the cause was not identified.
 
-Focused callback tests extract the actual callback definitions from the maintained source before compiling their fixtures. They complement, rather than replace, full API and hardware tests.
+The machine's own sleep problems — an SD card reader event that aborts the
+first suspend attempt, no S0ix residency, and an embedded-controller CPU limit
+after long sleeps — were checked against the timestamps and did not coincide
+with the failures above.
 
-## User-run hardware lifecycle
+### Fault seen with 0.1.2 (2026-11-28)
 
-HP ProBook 450 G8, 04f3:0c5e, firmware 3014, 79×79, Arch x86_64:
+After suspend with the lock screen waiting for a finger, authentication did not
+respond for about a minute; in another run it did not recover until the laptop
+was powered off. After a power cycle, three of three verifications matched.
+No USB log of the failure was captured. The code review that followed found the
+missing suspend support and the core close issue; the 0.2.0 hardware tests
+above then showed that the sensor also needs to be initialized again after
+resume.
+
+### 0.1.x lifecycle
+
+HP ProBook 450 G8, 04f3:0c5e, firmware 3014, 79×79, Arch x86_64, with the
+earlier `elanmoc` adaptation:
 
 1. Existing right-index sensor match and exact host UID match.
-2. Unregistered left-little finger → NO MATCH.
+2. Unregistered left-little finger → no match.
 3. No-finger verification cancelled after three seconds.
-4. Right-index matching immediately after cancellation.
-5. Nine-stage right-middle enrollment and matching.
-6. Exact first/right-index deletion; active COUNT 2 → 1.
+4. Right-index match immediately after cancellation.
+5. Nine-stage right-middle enrollment and match.
+6. Exact deletion of right-index; COUNT 2 → 1.
 7. Retained middle finger still matches at slot 1.
-8. Deleted right-index finger → NO MATCH.
-9. Right-index reenrollment; matching at slot 0.
+8. Deleted right-index finger → no match.
+9. Right-index re-enrollment; match at slot 0.
 10. Three close/open cycles.
-11. Both exact identities match after reopen; independent final COUNT 2.
+11. Both identities match after reopening; final COUNT 2.
 
-The cycle finished successfully without an exit crash. Detailed personal logs are not included in this bundle.
-
-## System integration
-
-The user installed `libfprint-elan-0c5e 1:1.94.100-2`. fprintd `1.94.5-2` linked `/usr/lib/libfprint-2.so.2`, listed right-index and right-middle, and returned `verify-match (done)` for right-index.
-
-## Later desktop observations (user-reported)
-
-On 2026-10-27 the user reported successful deletion and fresh enrollment through KDE, followed by working fingerprint authentication. The user also reported a reboot, first login with a password, then a successful fingerprint screen unlock. These are user observations rather than a new instrumented hardware test by this source-preparation step.
-
-Read-only inspection found no pam_fprintd entry on the SDDM login chain, while KDE's separate kde-fingerprint PAM service loads it. See LOGIN.md. The driver does not implement an Android-style mandatory password on the first unlock.
-
-## Release source and hardware confirmation
-
-Version 0.1.2 (recipe revision 6) only shortens comments. Version 0.1.1 (revision 5) added one enrollment error-path fix to 0.1.0, which includes the hardening fixes in SECURITY-AUDIT.md and recipe revision 4. Earlier instrumented physical lifecycle results used revision 2. On 2026-10-28, after receiving the revision-4 installation and reboot-test instructions, the hardware tester confirmed the driver works and authorized a stable release. No new instrumented transcript of that confirmation was supplied. It does not establish that every earlier lifecycle/fault-injection test was repeated on revision 4. The two-second reset delay is not a measured minimum.
-
-## Package validation
-
-The earlier revision-3 recipe completed on the development host with a source-path warning. Audited source's revision-4 makepkg build/check/package passed: three core suites, 26 API cases and three parser tests. The source-build-path warning remains; no prebuilt binary is distributed. No clean-chroot or namcap result is claimed and no prebuilt package is distributed.
+The user also reported KDE enrollment and deletion and fingerprint screen
+unlock after a reboot and password login. See [LOGIN.md](LOGIN.md).
 
 ## Not established
 
-Suspend/resume, repeated reboot stress testing, other machines, other firmware and Debian builds are not established. Neither a clean-chroot package build nor an independent security review has been completed; the local source audit is documented separately. Existing upstream USB replay tests requiring introspection/umockdev were not counted as passed. The single-driver hwdb comparison test was skipped; its generator ran.
+Other laptops and firmware, distributions other than Arch, clean-chroot package
+builds and an independent security review. Upstream replay tests that need
+introspection and umockdev are not counted.
 
-Run `./tools/test.sh` to reproduce the portable offline checks. The source export tools verify the reviewed manifest before creating release artifacts.
+The packaged library contains the build directory path of upstream libfprint's
+test emulation helper (`FPI_EMULATION_HELPER_BUILDDIR`), which makepkg reports
+as a `$srcdir` reference. This comes from upstream and is not changed here.

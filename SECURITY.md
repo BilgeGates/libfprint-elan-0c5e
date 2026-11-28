@@ -2,7 +2,7 @@
 
 Biometric comparison runs inside the sensor. libfprint validates command replies and maps the returned Linux identity to an exact host reference. Host `.fprint` files contain identity metadata, not restorable biometric templates.
 
-The legacy branch checks firmware/dimensions, reply framing, UID bounds/format, sensor-match results and exact host identity equality. Deletion requires a strict acknowledgment and count change. Cancellation explicitly aborts capture. No clear-all fallback is exposed.
+The driver checks firmware and dimensions, reply framing, identity bounds and format, sensor-match results and exact host identity equality. Deletion requires a strict acknowledgment and count change. Cancellation and suspend explicitly abort the scan, and stale scan replies are discarded. Clear storage runs only when a client requests it and is verified by a zero count.
 
 ## Sensitive data
 
@@ -18,4 +18,4 @@ Use issue templates for ordinary bugs after removing usernames and FP1 identity 
 
 See [SECURITY-AUDIT.md](docs/SECURITY-AUDIT.md) for reproduced defects, fixes and reproducible ASan/UBSan/LSan tests. This was a local source review, not an independent security assessment. Passing tests do not establish absence of all vulnerabilities, leaks or timing defects.
 
-Malicious sensor firmware, biometric liveness/spoof resistance, compromised root accounts, every third-party dependency and operating-system authentication policy are outside this review. Suspend/resume and other hardware/firmware/distribution runtime remain unverified.
+Malicious sensor firmware, biometric liveness/spoof resistance, compromised root accounts, every third-party dependency and operating-system authentication policy are outside this review. Other hardware, firmware and distributions remain unverified.

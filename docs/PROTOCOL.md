@@ -11,14 +11,45 @@ Target: USB `04f3:0c5e`, interface 0, firmware raw bytes `30 14`, sensor dimensi
 | Firmware | `40 19`, 2 bytes | 83, raw `30 14` (no 40 prefix) |
 | Dimensions | `00 0c`, 2 bytes | 83, four dimension bytes |
 | Active count | `40 ff 04`, 3 bytes | 83, `40 NN` |
-| Identify | `40 ff 03`, 3 bytes | 84, `40 slot` or a scan/status code |
-| Capture/enroll | `40 ff 01 …`, 7 bytes | 84, two-byte stage result |
+| Identify | `40 ff 03`, 3 bytes | 84, `40 slot` or a status code (see below) |
+| Enroll stage | `40 ff 01 count 09 stage 00`, 7 bytes | 84, `40 00` accepted, other values retry |
 | Matched identity | `40 ff 12 slot`, 4 bytes | 83, request 71 bytes; accepted identity frame sizes 64 or 71 |
 | Commit | `40 ff 11` + 69-byte identity body | 83, two-byte ACK |
 | Delete | `40 ff 13` + the same identity body | 83, two-byte ACK, then separate COUNT verification |
 | Abort | `40 ff 02`, 3 bytes | No IN request |
+| Clear storage | `40 ff 98`, 3 bytes | 83, `40 00` after about 0.5 s; COUNT is 0 afterwards |
 
 All endpoints above are hexadecimal. Ordinary replies are bounded and validated. Capture reads are cancellable; the abort write is not tied to the already-cancelled read token.
+
+In the enroll frame, `count` is the current number of stored prints. The
+firmware chooses the slot itself.
+
+## Scan status codes
+
+| Second byte | Meaning |
+| --- | --- |
+| `00`–`09` | Match at this slot |
+| `fd` | No match |
+| `41`–`44` | Finger off-center; retry |
+| other | Retry |
+
+Delete answers `40 fe` when the identity is not stored and `40 00` on success.
+
+## Firmware state
+
+After system suspend, and after clear storage, the firmware still answers
+commands but scans no longer report a finger. A USB reset, the 2 s wait and the
+READY…COUNT handshake restore it; no firmware command for power transitions is
+known. The clear opcode is the one used across the ELAN match-on-chip family
+(upstream `elanmoc_remove_all_cmd`); on firmware 3014 it was confirmed on the
+tested sensor.
+
+## Stale scan replies
+
+An aborted scan may leave a reply on endpoint 84; this was not captured in a
+USB log. Before every
+scan the driver reads endpoint 84 with a 20 ms timeout until it times out or
+returns no data, at most 16 times.
 
 ## Linux identity representation
 
@@ -42,4 +73,4 @@ The maximum accepted UID is 57 bytes, fitting the shortest accepted 64-byte INFO
 - COUNT was observed as 0, 1 and 2 in the clean/re-enrollment lifecycle. Indices remained sparse after deletion.
 - An explicit historical HP clear received ACK `40 00` and a fresh COUNT 0, while INFO retained old metadata. Therefore metadata non-emptiness does not prove an active enrollment or failure of logical deletion.
 
-The clear command is not part of the distributed driver's delete/enroll fallback or provided installation tool. No claim is made about physical secure erasure of flash. No proprietary decompiled functions are included here.
+Clear storage is only sent when a client asks for it; fprintd does so before the first enrollment on a system with no stored prints. It is never used as a fallback for a failed delete or enrollment. No claim is made about physical secure erasure of flash. No proprietary decompiled functions are included here.

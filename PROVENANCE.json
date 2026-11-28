@@ -1,6 +1,6 @@
 {
   "project": "libfprint-elan-0c5e",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "target": {
     "model": "HP ProBook 450 G8",
     "usb_id": "04f3:0c5e",
@@ -13,13 +13,19 @@
     "commit": "6f9479c3d55f847c1b3769f28ceb99227f9858cf",
     "version": "1.94.100"
   },
-  "source_policy": "Preserves target wire protocol; hardens identity validation, bounds, error ownership and READY boundary handling. Synthetic fixture lifetime corrected.",
+  "source_policy": "Separate elanmoc_legacy driver; upstream elanmoc unmodified. Core patches: deferred close while suspended, no sysfs wakeup setup for emulated USB devices. Sensor re-initialized after resume and after clear storage.",
   "artifacts": {
-    "patches/0001-elan-0c5e-fw3014.patch": {
-      "sha256": "2bc567134da656843ffa0dcdef9b4ab23003c227212e2d1efc0a9654acb22311"
+    "patches/0001-fp-device-allow-closing-a-suspended-device.patch": {
+      "sha256": "45263b4081448c71e8d0e5dfc0d1a574c6ec4ffb26ee629725c00e553a5852d1"
+    },
+    "patches/0002-fpi-device-skip-wakeup-setup-for-emulated-usb-devices.patch": {
+      "sha256": "052058cddaa8838fe37795b0ce1fa3756ae2fdd08b53c6b573e5738c9288aca3"
+    },
+    "patches/0003-elanmoc_legacy-add-driver-for-elan-04f3-0c5e.patch": {
+      "sha256": "21cc2a115802300f4b7ee9e44b389674cdb0e8f8782d08b2bcd3156ab80d0b94"
     },
     "libfprint-elan-source.tar.gz": {
-      "sha256": "adb3cd92366794c3bc54dfbf753b5e3d8e42ae81fee3e4e4314879eb8371c826"
+      "sha256": "861a41b2d4e7fc2c11e6b7c695eea403567e5edb3b41ad3cf347032e8ea1d4c8"
     }
   },
   "later_user_reports": [
@@ -27,12 +33,17 @@
     "Reboot then password login then fingerprint screen unlock successful"
   ],
   "local_audit": {
-    "date": "2026-10-28",
+    "date": "2026-11-28",
     "independent": false,
     "physical_sensor_used": false,
     "report": "docs/SECURITY-AUDIT.md",
-    "asan_ubsan_lsan_api_scenarios": 26,
-    "parser_mutations": 300608,
+    "driver_tests": 77,
+    "core_tests_added": 3,
+    "sanitizers": "address,undefined,leak",
+    "static_analysis": [
+      "gcc -fanalyzer",
+      "clang --analyze"
+    ],
     "hardware_feedback_is_separate": true
   },
   "baseline_arch_package": {
@@ -41,8 +52,9 @@
     "fprintd": "1.94.5-2"
   },
   "arch_package": {
-    "version": "1:1.94.100-6",
+    "version": "1:1.94.100-8",
     "prebuilt_binary_distributed": false,
-    "hardware_feedback": "Tester confirmed updated driver works on 2026-10-28; no new instrumented transcript supplied."
+    "migrates_records_from": "elanmoc",
+    "hardware_feedback": "0.2.0 tested on the target 2026-11-28: migration, suspend with a waiting verification, fprintd delete, clear and enrollment; see docs/TESTING.md."
   }
 }

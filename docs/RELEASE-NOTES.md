@@ -1,3 +1,31 @@
+# 0.2.0
+
+Released 2026-11-28. The sensor moves from a patched `elanmoc` driver to its own
+`elanmoc_legacy` driver, and the release fixes fingerprint authentication after
+system suspend.
+
+Before this release a lock screen that was waiting for a finger could stop
+responding after sleep until the sensor was power-cycled. The driver had no
+suspend support, libfprint refused to close a suspended device, and the sensor
+stops reporting a finger after sleep until it is initialized again. All three
+are fixed. The driver also discards any reply an aborted scan may have left
+before starting the next one; see [ARCHITECTURE.md](ARCHITECTURE.md).
+
+The driver now supports clearing the sensor storage. fprintd therefore deletes
+prints from the sensor when a finger is removed; up to 0.1.x those templates
+stayed on the sensor. On a system with no stored prints, fprintd clears the
+sensor before the first enrollment, which also removes such leftovers.
+
+Upgrading changes the driver name under which fprintd stores records. The Arch
+package migrates existing records automatically and keeps the old files, so no
+new enrollment is needed. Other installations run `elanmoc-legacy-migrate`
+once; see [INSTALLATION.md](INSTALLATION.md).
+
+Offline validation covers 77 driver tests, three new core tests, sanitizers,
+static analysis and mutation testing. Suspend, migration, delete, clear and
+enrollment were also tested on the hardware; see [TESTING.md](TESTING.md). Arch recipe
+revision 1:1.94.100-8.
+
 # 0.1.2
 
 Released 2026-11-27. Code comments in the driver and its tests were shortened. There is no functional change; the offline test suite passes. Arch recipe revision 1:1.94.100-6.

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.0 — 2026-11-28
+
+The sensor is now driven by a separate `elanmoc_legacy` driver; the upstream
+`elanmoc` driver is unmodified.
+
+- Keep a waiting verification (for example a lock screen) working across system
+  suspend: the scan is aborted before sleep, and after resume the sensor is
+  initialized again and the scan restarts. Without the new initialization the
+  sensor no longer reported a finger after sleep. Enrollment, deletion and
+  clearing are refused during suspend and fail cleanly.
+- Add storage clear (`40 ff 98`). With delete and clear present libfprint
+  reports `FP_DEVICE_FEATURE_STORAGE`, so fprintd now deletes prints from the
+  sensor, removes stale sensor prints and clears the sensor before the first
+  enrollment. Previously removed fingers stayed on the sensor.
+- Discard any reply left on the scan endpoint before each scan, so a result
+  from an aborted scan is never taken as the answer to a new one.
+- libfprint core: closing a suspended device waits for resume instead of failing
+  with "busy", which previously left fprintd holding the device.
+- Add `elanmoc-legacy-migrate`, which moves fprintd records from the `elanmoc`
+  to the `elanmoc_legacy` driver name. The Arch package runs it on upgrade.
+- Replace the earlier tests with 77 driver tests against a strict USB transcript
+  that also covers USB reset, claim and release, three new core tests, and a
+  sanitizer, static analysis and format check.
+- Ship the change as three patches against upstream libfprint.
+- Arch recipe revision 8.
+
 ## 0.1.2 — 2026-11-27
 
 - Shorter code comments in the driver and tests. No functional change.
@@ -20,5 +46,3 @@ First stable project release for ELAN 04f3:0c5e firmware 3014 on the documented 
 - Harden close-error ownership, modern identity parsing, malformed FP1 metadata and the final READY retry boundary.
 - Add 26 synthetic public-API scenarios, three parser tests, mutation/stress checks and reproducible sanitizer/leak auditing.
 - Provide English documentation, upstream provenance, a standalone patch, deterministic source exports and an Arch source recipe.
-
-Hardware lifecycle testing and later confirmation of the updated driver are documented in docs/TESTING.md. Other hardware, firmware and distribution runtime support remain unverified.
