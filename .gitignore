@@ -1,5 +1,6 @@
 /build/
 /build-sanitize/
+/build-fuzz/
 /dist/
 /packaging/arch/src/
 /packaging/arch/pkg/
