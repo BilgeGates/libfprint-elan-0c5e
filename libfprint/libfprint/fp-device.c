@@ -891,6 +891,37 @@ fp_device_open_finish (FpDevice     *device,
   return g_task_propagate_boolean (G_TASK (result), error);
 }
 
+static void
+start_close (FpDevice *device, GTask *task)
+{
+  FpDevicePrivate *priv = fp_device_get_instance_private (device);
+
+  priv->current_action = FPI_DEVICE_ACTION_CLOSE;
+  priv->current_task = task;
+  setup_task_cancellable (device);
+
+  FP_DEVICE_GET_CLASS (device)->close (device);
+}
+
+/* Runs a close that was requested while the device was suspended. */
+static void
+run_pending_close (FpDevice *device)
+{
+  FpDevicePrivate *priv = fp_device_get_instance_private (device);
+  GTask *task = g_steal_pointer (&priv->pending_close_task);
+
+  if (!task)
+    return;
+
+  if (g_task_return_error_if_cancelled (task))
+    {
+      g_object_unref (task);
+      return;
+    }
+
+  start_close (device, task);
+}
+
 /**
  * fp_device_close:
  * @device: a #FpDevice
@@ -922,19 +953,24 @@ fp_device_close (FpDevice           *device,
       return;
     }
 
-  if (priv->current_task || priv->is_suspended)
+  if (priv->current_task || priv->pending_close_task)
     {
       g_task_return_error (task,
                            fpi_device_error_new (FP_DEVICE_ERROR_BUSY));
       return;
     }
 
-  priv->current_action = FPI_DEVICE_ACTION_CLOSE;
-  priv->current_task = g_steal_pointer (&task);
-  setup_task_cancellable (device);
+  /* Releasing a device must not fail just because the system is asleep. */
+  if (priv->is_suspended)
+    {
+      g_debug ("Device is suspended, closing it on resume");
+      priv->pending_close_task = g_steal_pointer (&task);
+      return;
+    }
 
-  FP_DEVICE_GET_CLASS (device)->close (device);
+  start_close (device, g_steal_pointer (&task));
 }
+
 
 /**
  * fp_device_close_finish:
@@ -1065,10 +1101,16 @@ fp_device_resume (FpDevice           *device,
     {
       g_task_return_error (task,
                            fpi_device_error_new (FP_DEVICE_ERROR_REMOVED));
+      run_pending_close (device);
       return;
     }
 
   priv->suspend_resume_task = g_steal_pointer (&task);
+  g_signal_connect_object (priv->suspend_resume_task,
+                           "notify::completed",
+                           G_CALLBACK (run_pending_close),
+                           device,
+                           G_CONNECT_SWAPPED);
 
   fpi_device_resume (device);
 }

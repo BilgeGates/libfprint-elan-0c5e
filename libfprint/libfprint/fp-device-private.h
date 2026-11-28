@@ -90,6 +90,7 @@ typedef struct
   /* Suspend/resume tasks */
   GTask  *suspend_resume_task;
   GError *suspend_error;
+  GTask  *pending_close_task;
 
   /* Device temperature model information and state */
   GSource      *temp_timeout;
