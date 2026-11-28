@@ -1842,7 +1842,7 @@ fpi_device_configure_wakeup (FpDevice *device, gboolean enabled)
     {
     case FP_DEVICE_TYPE_USB:
       {
-#if G_USB_CHECK_VERSION(0, 4, 0)
+#if G_USB_CHECK_VERSION (0, 4, 0)
         /* JSON-emulated devices have no physical parent/sysfs attributes. */
         if (g_usb_device_is_emulated (priv->usb_device))
           break;
