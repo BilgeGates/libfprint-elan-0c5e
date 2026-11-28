@@ -1,0 +1,16 @@
+diff --git a/libfprint/fpi-device.c b/libfprint/fpi-device.c
+index 9500b3a..f4e1301 100644
+--- a/libfprint/fpi-device.c
++++ b/libfprint/fpi-device.c
+@@ -1842,6 +1842,11 @@ fpi_device_configure_wakeup (FpDevice *device, gboolean enabled)
+     {
+     case FP_DEVICE_TYPE_USB:
+       {
++#if G_USB_CHECK_VERSION (0, 4, 0)
++        /* JSON-emulated devices have no physical parent/sysfs attributes. */
++        if (g_usb_device_is_emulated (priv->usb_device))
++          break;
++#endif
+         g_autoptr(GString) ports = NULL;
+         g_autoptr(GUsbDevice) dev = NULL;
+         const char *wakeup_command = enabled ? "enabled" : "disabled";

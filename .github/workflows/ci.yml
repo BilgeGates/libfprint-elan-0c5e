@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+      # LeakSanitizer needs ptrace; tools/test.sh refuses to pass without it.
+      options: --cap-add SYS_PTRACE
+    steps:
+      - name: Install dependencies
+        run: pacman -Syu --noconfirm --needed git meson ninja glib2-devel libgusb libusb json-glib uncrustify python
+
+      - uses: actions/checkout@v4
+
+      - name: Verify checksums
+        run: sha256sum --quiet --check checksums.sha256
+
+      - name: Unit tests and format
+        run: ./tools/test.sh
+
+      - name: Unit tests under ASan, UBSan and LeakSanitizer
+        run: ./tools/test.sh --sanitize
+
+      - name: Patches reproduce the bundled tree
+        run: |
+          git clone --quiet https://gitlab.freedesktop.org/libfprint/libfprint.git /tmp/upstream
+          git -C /tmp/upstream checkout --quiet 6f9479c3d55f847c1b3769f28ceb99227f9858cf
+          for p in patches/0*.patch; do git -C /tmp/upstream apply "$PWD/$p"; done
+          rm -rf /tmp/upstream/.git
+          diff -r /tmp/upstream libfprint

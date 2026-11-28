@@ -16,7 +16,7 @@ output = args.output
 if output.exists():
     raise SystemExit(f'Output already exists: {output}; remove it explicitly before regeneration.')
 output.parent.mkdir(parents=True, exist_ok=True)
-excluded = {'.git', '__pycache__', 'build', 'builddir', 'build-audit', 'build-security'}
+excluded = {'.git', '__pycache__', 'build', 'builddir', 'build-sanitize'}
 files = sorted(p for p in source.rglob('*') if p.is_file() and
                not excluded.intersection(p.relative_to(source).parts) and
                p.suffix != '.pyc')

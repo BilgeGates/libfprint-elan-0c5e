@@ -1,0 +1,5028 @@
+diff --git a/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.c b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.c
+new file mode 100644
+index 0000000..788a58e
+--- /dev/null
++++ b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.c
+@@ -0,0 +1,1187 @@
++/*
++ * ELAN 04f3:0c5e (firmware 0x3014) match-on-chip driver for libfprint
++ * Copyright (C) 2026 Khatai Huseynzada
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#define FP_COMPONENT "elanmoc_legacy"
++
++#include "drivers_api.h"
++#include "elanmoc_legacy.h"
++#include "elanmoc_legacy_proto.h"
++
++/*
++ * The sensor stores templates and matches on chip. The host keeps one
++ * identity string per print; after a match the identity of the matched slot
++ * is read back and compared with the host's reference.
++ */
++
++typedef void (*ReplyCallback) (FpiDeviceElanmocLegacy *self,
++                               const guint8           *reply,
++                               gsize                   len,
++                               GError                 *error);
++
++typedef gboolean (*ReplyCheck) (const guint8 *reply,
++                                gsize         len,
++                                GError      **error);
++
++typedef enum {
++  EXCHANGE_COMMAND,
++  EXCHANGE_SCAN,
++  EXCHANGE_DRAIN,
++} ExchangeKind;
++
++typedef struct
++{
++  ExchangeKind  kind;
++  gsize         reply_len;
++  ReplyCallback callback;
++  ReplyCheck    check;
++  guint         empty_reads;
++} Exchange;
++
++enum init_states {
++  INIT_RESET,
++  INIT_CLAIM,
++  INIT_READY,
++  INIT_MODE,
++  INIT_FIRMWARE,
++  INIT_DIMENSIONS,
++  INIT_COUNT,
++  INIT_NUM_STATES,
++};
++
++enum identify_states {
++  IDENTIFY_INIT,
++  IDENTIFY_COUNT,
++  IDENTIFY_MODE,
++  IDENTIFY_DRAIN,
++  IDENTIFY_SCAN,
++  IDENTIFY_INFO,
++  IDENTIFY_NUM_STATES,
++};
++
++enum enroll_states {
++  ENROLL_COUNT,
++  ENROLL_DRAIN,
++  ENROLL_SCAN,
++  ENROLL_COMMIT,
++  ENROLL_NUM_STATES,
++};
++
++enum delete_states {
++  DELETE_COUNT_BEFORE,
++  DELETE_SEND,
++  DELETE_COUNT_AFTER,
++  DELETE_CHECK,
++  DELETE_NUM_STATES,
++};
++
++enum clear_states {
++  CLEAR_SEND,
++  CLEAR_INIT,
++  CLEAR_CHECK,
++  CLEAR_NUM_STATES,
++};
++
++struct _FpiDeviceElanmocLegacy
++{
++  FpDevice      parent;
++
++  FpiSsm       *task_ssm;
++  GCancellable *scan_cancellable;
++  gboolean      claimed;
++  gboolean      needs_init;
++  gboolean      scanning;
++  gboolean      suspend_requested;
++  gboolean      suspended;
++
++  guint         count;
++  guint         count_before;
++  guint         ready_tries;
++  guint         drained;
++  guint         stage;
++  guint         slot;
++
++  guint8        uid[ELAN_LEGACY_UID_MAX];
++  gsize         uid_len;
++};
++
++G_DEFINE_TYPE (FpiDeviceElanmocLegacy, fpi_device_elanmoc_legacy, FP_TYPE_DEVICE)
++
++static const FpIdEntry id_table[] = {
++  { .vid = 0x04f3, .pid = 0x0c5e, },
++  { .vid = 0, .pid = 0, .driver_data = 0 },
++};
++
++/* USB exchange: an optional command frame, then an optional reply. */
++
++static void
++exchange_finish (FpiDeviceElanmocLegacy *self,
++                 Exchange               *exchange,
++                 const guint8           *reply,
++                 gsize                   len,
++                 GError                 *error)
++{
++  ReplyCallback callback = exchange->callback;
++  ReplyCheck check = exchange->check;
++
++  if (exchange->kind == EXCHANGE_SCAN)
++    self->scanning = FALSE;
++
++  g_free (exchange);
++
++  if (!check)
++    {
++      callback (self, reply, len, error);
++      return;
++    }
++
++  if (!error)
++    check (reply, len, &error);
++
++  if (error)
++    fpi_ssm_mark_failed (self->task_ssm, error);
++  else
++    fpi_ssm_next_state (self->task_ssm);
++}
++
++static void exchange_read (FpiDeviceElanmocLegacy *self,
++                           Exchange               *exchange);
++
++static void
++exchange_read_cb (FpiUsbTransfer *transfer,
++                  FpDevice       *device,
++                  gpointer        user_data,
++                  GError         *error)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++  Exchange *exchange = user_data;
++
++  if (!error && transfer->actual_length == 0 &&
++      exchange->kind != EXCHANGE_DRAIN &&
++      exchange->empty_reads++ < ELAN_LEGACY_EMPTY_READS_MAX)
++    {
++      exchange_read (self, exchange);
++      return;
++    }
++
++  exchange_finish (self, exchange, transfer->buffer, transfer->actual_length, error);
++}
++
++static void
++exchange_read (FpiDeviceElanmocLegacy *self, Exchange *exchange)
++{
++  FpiUsbTransfer *transfer = fpi_usb_transfer_new (FP_DEVICE (self));
++  GCancellable *cancellable = NULL;
++  guint8 endpoint = ELAN_LEGACY_EP_CMD_IN;
++  guint timeout = ELAN_LEGACY_CMD_TIMEOUT_MS;
++
++  switch (exchange->kind)
++    {
++    case EXCHANGE_SCAN:
++      endpoint = ELAN_LEGACY_EP_SCAN_IN;
++      cancellable = self->scan_cancellable;
++      timeout = 0;
++      break;
++
++    case EXCHANGE_DRAIN:
++      endpoint = ELAN_LEGACY_EP_SCAN_IN;
++      timeout = ELAN_LEGACY_DRAIN_TIMEOUT_MS;
++      break;
++
++    case EXCHANGE_COMMAND:
++      break;
++    }
++
++  fpi_usb_transfer_fill_bulk (transfer, endpoint, exchange->reply_len);
++  fpi_usb_transfer_submit (transfer, timeout, cancellable, exchange_read_cb, exchange);
++}
++
++static void
++exchange_sent_cb (FpiUsbTransfer *transfer,
++                  FpDevice       *device,
++                  gpointer        user_data,
++                  GError         *error)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++  Exchange *exchange = user_data;
++
++  if (error || exchange->reply_len == 0)
++    {
++      exchange_finish (self, exchange, NULL, 0, error);
++      return;
++    }
++
++  exchange_read (self, exchange);
++}
++
++/*
++ * Every USB transaction goes through here. The reply is handed to @callback,
++ * or, for plain request/response steps, checked by @check after which the
++ * task state machine advances or fails.
++ */
++static void
++exchange_full (FpiDeviceElanmocLegacy *self,
++               const ElanLegacyFrame  *frame,
++               ExchangeKind            kind,
++               gsize                   reply_len,
++               ReplyCallback           callback,
++               ReplyCheck              check)
++{
++  Exchange *exchange = g_new0 (Exchange, 1);
++  FpiUsbTransfer *transfer;
++
++  g_assert (reply_len <= ELAN_LEGACY_REPLY_MAX);
++  g_assert ((callback == NULL) != (check == NULL));
++
++  exchange->kind = kind;
++  exchange->reply_len = reply_len;
++  exchange->callback = callback;
++  exchange->check = check;
++
++  if (kind == EXCHANGE_SCAN)
++    {
++      g_clear_object (&self->scan_cancellable);
++      self->scan_cancellable = g_cancellable_new ();
++      self->scanning = TRUE;
++    }
++
++  if (!frame)
++    {
++      exchange_read (self, exchange);
++      return;
++    }
++
++  transfer = fpi_usb_transfer_new (FP_DEVICE (self));
++  transfer->short_is_error = TRUE;
++  fpi_usb_transfer_fill_bulk_full (transfer, ELAN_LEGACY_EP_CMD_OUT,
++                                   g_memdup2 (frame->data, frame->len),
++                                   frame->len, g_free);
++  fpi_usb_transfer_submit (transfer, ELAN_LEGACY_CMD_TIMEOUT_MS, NULL,
++                           exchange_sent_cb, exchange);
++}
++
++static void
++exchange (FpiDeviceElanmocLegacy *self,
++          const ElanLegacyFrame  *frame,
++          ExchangeKind            kind,
++          gsize                   reply_len,
++          ReplyCallback           callback)
++{
++  exchange_full (self, frame, kind, reply_len, callback, NULL);
++}
++
++static void
++exchange_checked (FpiDeviceElanmocLegacy *self,
++                  const ElanLegacyFrame  *frame,
++                  gsize                   reply_len,
++                  ReplyCheck              check)
++{
++  exchange_full (self, frame, EXCHANGE_COMMAND, reply_len, NULL, check);
++}
++
++static void
++exchange_command (FpiDeviceElanmocLegacy *self,
++                  ElanLegacyOp            op,
++                  gsize                   reply_len,
++                  ReplyCallback           callback)
++{
++  ElanLegacyFrame frame;
++
++  elan_legacy_frame_command (&frame, op);
++  exchange (self, &frame, EXCHANGE_COMMAND, reply_len, callback);
++}
++
++/* Shared helpers */
++
++static GError *
++cancelled_error (void)
++{
++  return g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "Operation was cancelled");
++}
++
++static gboolean
++task_cancelled (FpiDeviceElanmocLegacy *self)
++{
++  return g_cancellable_is_cancelled (fpi_device_get_cancellable (FP_DEVICE (self)));
++}
++
++static void
++suspend_park (FpiDeviceElanmocLegacy *self)
++{
++  self->suspend_requested = FALSE;
++  self->suspended = TRUE;
++  fpi_device_suspend_complete (FP_DEVICE (self), NULL);
++}
++
++static gboolean
++release_interface (FpiDeviceElanmocLegacy *self, GError **error)
++{
++  if (!self->claimed)
++    return TRUE;
++
++  self->claimed = FALSE;
++  return g_usb_device_release_interface (fpi_device_get_usb_device (FP_DEVICE (self)), 0, 0, error);
++}
++
++static void
++count_cb (FpiDeviceElanmocLegacy *self, const guint8 *reply, gsize len, GError *error)
++{
++  if (!error)
++    elan_legacy_parse_count (reply, len, &self->count, &error);
++
++  if (error)
++    fpi_ssm_mark_failed (self->task_ssm, error);
++  else
++    fpi_ssm_next_state (self->task_ssm);
++}
++
++static void
++drain_cb (FpiDeviceElanmocLegacy *self, const guint8 *reply, gsize len, GError *error)
++{
++  if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT) ||
++      (!error && len == 0))
++    {
++      g_clear_error (&error);
++      fpi_ssm_next_state (self->task_ssm);
++      return;
++    }
++
++  if (error)
++    {
++      fpi_ssm_mark_failed (self->task_ssm, error);
++      return;
++    }
++
++  fp_warn ("Discarding a stale %zu-byte scan reply (status 0x%02x)",
++           len, len > 1 ? reply[1] : 0);
++
++  if (++self->drained >= ELAN_LEGACY_DRAIN_MAX)
++    {
++      fpi_ssm_mark_failed (self->task_ssm,
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                     "Sensor keeps sending stale scan replies"));
++      return;
++    }
++
++  exchange (self, NULL, EXCHANGE_DRAIN, ELAN_LEGACY_REPLY_MAX, drain_cb);
++}
++
++static void
++start_drain (FpiDeviceElanmocLegacy *self)
++{
++  self->drained = 0;
++  exchange (self, NULL, EXCHANGE_DRAIN, ELAN_LEGACY_REPLY_MAX, drain_cb);
++}
++
++/*
++ * A scan read only ends when a finger is seen. To stop it the read is
++ * cancelled and the sensor is told to abort, which has no reply.
++ */
++static void
++scan_abort_cb (FpiDeviceElanmocLegacy *self, const guint8 *reply, gsize len, GError *error)
++{
++  if (self->suspend_requested && !task_cancelled (self))
++    {
++      if (error)
++        {
++          fp_warn ("Abort before suspend failed, the scan restarts on resume: %s",
++                   error->message);
++          g_error_free (error);
++        }
++      suspend_park (self);
++      return;
++    }
++
++  /* The caller sees G_IO_ERROR_CANCELLED either way, so keep the failure visible. */
++  if (error)
++    {
++      fp_warn ("Abort after cancellation failed: %s", error->message);
++      g_error_free (error);
++    }
++
++  fpi_ssm_mark_failed (self->task_ssm,
++                       cancelled_error ());
++}
++
++static void
++start_scan (FpiDeviceElanmocLegacy *self,
++            const ElanLegacyFrame  *frame,
++            ReplyCallback           callback)
++{
++  if (task_cancelled (self))
++    fpi_ssm_mark_failed (self->task_ssm, cancelled_error ());
++  else
++    exchange (self, frame, EXCHANGE_SCAN, 2, callback);
++}
++
++static gboolean
++scan_interrupted (FpiDeviceElanmocLegacy *self, GError *error)
++{
++  if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++    return FALSE;
++
++  g_error_free (error);
++  exchange_command (self, ELAN_LEGACY_OP_ABORT, 0, scan_abort_cb);
++  return TRUE;
++}
++
++static gboolean
++print_get_uid (FpPrint *print,
++               guint8   uid[ELAN_LEGACY_UID_MAX],
++               gsize   *uid_len,
++               GError **error)
++{
++  g_autoptr(GVariant) data = NULL;
++  g_autoptr(GVariant) uid_variant = NULL;
++  const guint8 *stored;
++  guint8 reserved0, reserved1;
++
++  g_object_get (print, "fpi-data", &data, NULL);
++
++  if (data && g_variant_check_format_string (data, "(yy@ay)", FALSE))
++    {
++      g_variant_get (data, "(yy@ay)", &reserved0, &reserved1, &uid_variant);
++      stored = g_variant_get_fixed_array (uid_variant, uid_len, 1);
++
++      if (reserved0 == 0 && reserved1 == 0 && elan_legacy_uid_valid (stored, *uid_len))
++        {
++          memcpy (uid, stored, *uid_len);
++          return TRUE;
++        }
++    }
++
++  g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID,
++                       "Print does not belong to this driver");
++  return FALSE;
++}
++
++static void
++print_set_identity (FpPrint *print, const guint8 *uid, gsize uid_len)
++{
++  g_autofree gchar *user_id = g_strndup ((const gchar *) uid, uid_len);
++  GVariant *uid_variant = g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, uid, uid_len, 1);
++
++  fpi_print_set_type (print, FPI_PRINT_RAW);
++  fpi_print_set_device_stored (print, TRUE);
++  g_object_set (print,
++                "fpi-data", g_variant_new ("(yy@ay)", 0, 0, uid_variant),
++                "description", user_id,
++                NULL);
++  fpi_print_fill_from_user_id (print, user_id);
++}
++
++/* Completion of every action. */
++
++static void
++task_done (FpiSsm *ssm, FpDevice *device, GError *error)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++  FpPrint *print = NULL;
++
++  self->task_ssm = NULL;
++
++  if (error)
++    {
++      fpi_device_action_error (device, error);
++    }
++  else
++    {
++      switch (fpi_device_get_current_action (device))
++        {
++        case FPI_DEVICE_ACTION_VERIFY:
++          fpi_device_verify_complete (device, NULL);
++          break;
++
++        case FPI_DEVICE_ACTION_IDENTIFY:
++          fpi_device_identify_complete (device, NULL);
++          break;
++
++        case FPI_DEVICE_ACTION_ENROLL:
++          fpi_device_get_enroll_data (device, &print);
++          fpi_device_enroll_complete (device, g_object_ref (print), NULL);
++          break;
++
++        case FPI_DEVICE_ACTION_DELETE:
++          fpi_device_delete_complete (device, NULL);
++          break;
++
++        case FPI_DEVICE_ACTION_CLEAR_STORAGE:
++          fpi_device_clear_storage_complete (device, NULL);
++          break;
++
++        case FPI_DEVICE_ACTION_NONE:
++        case FPI_DEVICE_ACTION_PROBE:
++        case FPI_DEVICE_ACTION_OPEN:
++        case FPI_DEVICE_ACTION_CLOSE:
++        case FPI_DEVICE_ACTION_CAPTURE:
++        case FPI_DEVICE_ACTION_LIST:
++          g_assert_not_reached ();
++        }
++    }
++
++  /* A suspend that arrived after the last scan completes with the action. */
++  if (self->suspend_requested)
++    {
++      self->suspend_requested = FALSE;
++      fpi_device_suspend_complete (device, NULL);
++    }
++}
++
++/*
++ * Initialization: USB reset, a wait for the firmware, then the handshake.
++ * It runs at open, and as a step of any action after an event that resets the
++ * firmware's scan state: system resume and clearing the storage. The sensor
++ * still answers commands then, but no longer reports a finger.
++ */
++
++static void
++init_ready_cb (FpiDeviceElanmocLegacy *self, const guint8 *reply, gsize len, GError *error)
++{
++  gboolean ready = FALSE;
++
++  if (!error)
++    elan_legacy_parse_ready (reply, len, &ready, &error);
++
++  if (error)
++    {
++      fpi_ssm_mark_failed (self->task_ssm, error);
++      return;
++    }
++
++  if (ready)
++    fpi_ssm_next_state (self->task_ssm);
++  else if (++self->ready_tries < ELAN_LEGACY_READY_RETRIES)
++    fpi_ssm_jump_to_state (self->task_ssm, INIT_READY);
++  else
++    fpi_ssm_mark_failed (self->task_ssm,
++                         fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                                   "Sensor did not become ready"));
++}
++
++static void
++init_run_state (FpiSsm *ssm, FpDevice *device)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++  GUsbDevice *usb = fpi_device_get_usb_device (device);
++  ElanLegacyFrame frame;
++  GError *error = NULL;
++
++  self->task_ssm = ssm;
++
++  switch (fpi_ssm_get_cur_state (ssm))
++    {
++    case INIT_RESET:
++      if (!release_interface (self, &error))
++        {
++          fp_dbg ("Releasing the interface before reset failed: %s", error->message);
++          g_clear_error (&error);
++        }
++      if (!g_usb_device_reset (usb, &error))
++        {
++          fpi_ssm_mark_failed (ssm, error);
++          break;
++        }
++      self->ready_tries = 0;
++      fpi_ssm_next_state_delayed (ssm, ELAN_LEGACY_RESET_DELAY_MS);
++      break;
++
++    case INIT_CLAIM:
++      if (!g_usb_device_claim_interface (usb, 0, 0, &error))
++        {
++          fpi_ssm_mark_failed (ssm, error);
++          break;
++        }
++      self->claimed = TRUE;
++      fpi_ssm_next_state (ssm);
++      break;
++
++    case INIT_READY:
++      exchange_command (self, ELAN_LEGACY_OP_READY, 2, init_ready_cb);
++      break;
++
++    case INIT_MODE:
++      elan_legacy_frame_mode (&frame);
++      exchange_checked (self, &frame, 2, elan_legacy_parse_ack);
++      break;
++
++    case INIT_FIRMWARE:
++      elan_legacy_frame_firmware (&frame);
++      exchange_checked (self, &frame, 2, elan_legacy_parse_firmware);
++      break;
++
++    case INIT_DIMENSIONS:
++      elan_legacy_frame_dimensions (&frame);
++      exchange_checked (self, &frame, 4, elan_legacy_parse_dimensions);
++      break;
++
++    case INIT_COUNT:
++      exchange_command (self, ELAN_LEGACY_OP_COUNT, 2, count_cb);
++      break;
++    }
++}
++
++static void
++start_init (FpiDeviceElanmocLegacy *self, FpiSsm *parent)
++{
++  fpi_ssm_start_subsm (parent, fpi_ssm_new (FP_DEVICE (self), init_run_state, INIT_NUM_STATES));
++}
++
++/* Open */
++
++static void
++open_done (FpiSsm *ssm, FpDevice *device, GError *error)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++
++  self->task_ssm = NULL;
++  if (error)
++    release_interface (self, NULL);
++
++  fpi_device_open_complete (device, error);
++}
++
++static void
++elanmoc_legacy_open (FpDevice *device)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++
++  self->task_ssm = fpi_ssm_new (device, init_run_state, INIT_NUM_STATES);
++  fpi_ssm_start (self->task_ssm, open_done);
++}
++
++/* Close */
++
++static void
++close_abort_cb (FpiDeviceElanmocLegacy *self, const guint8 *reply, gsize len, GError *error)
++{
++  GError *release_error = NULL;
++
++  release_interface (self, &release_error);
++  if (error)
++    g_clear_error (&release_error);
++  else
++    error = release_error;
++
++  g_clear_object (&self->scan_cancellable);
++  fpi_device_close_complete (FP_DEVICE (self), error);
++}
++
++static void
++elanmoc_legacy_close (FpDevice *device)
++{
++  exchange_command (FPI_DEVICE_ELANMOC_LEGACY (device), ELAN_LEGACY_OP_ABORT, 0, close_abort_cb);
++}
++
++/* Verify and identify */
++
++static void
++report_match (FpiDeviceElanmocLegacy *self, FpPrint *scanned, GError *retry)
++{
++  FpDevice *device = FP_DEVICE (self);
++
++  if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_VERIFY)
++    {
++      FpPrint *enrolled = NULL;
++      FpiMatchResult result = FPI_MATCH_FAIL;
++
++      fpi_device_get_verify_data (device, &enrolled);
++      if (retry)
++        result = FPI_MATCH_ERROR;
++      else if (scanned && fp_print_equal (enrolled, scanned))
++        result = FPI_MATCH_SUCCESS;
++
++      fpi_device_verify_report (device, result, scanned, retry);
++    }
++  else
++    {
++      GPtrArray *prints = NULL;
++      FpPrint *match = NULL;
++      guint index;
++
++      fpi_device_get_identify_data (device, &prints);
++      if (scanned && g_ptr_array_find_with_equal_func (prints, scanned,
++                                                       (GEqualFunc) fp_print_equal, &index))
++        match = g_ptr_array_index (prints, index);
++
++      fpi_device_identify_report (device, match, scanned, retry);
++    }
++}
++
++static void
++identify_scan_cb (FpiDeviceElanmocLegacy *self, const guint8 *reply, gsize len, GError *error)
++{
++  ElanLegacyScanResult result;
++
++  if (error && scan_interrupted (self, error))
++    return;
++
++  if (!error)
++    elan_legacy_parse_scan (reply, len, &result, &self->slot, &error);
++
++  if (error)
++    {
++      fpi_ssm_mark_failed (self->task_ssm, error);
++      return;
++    }
++
++  fp_dbg ("Scan result 0x%02x", reply[1]);
++
++  switch (result)
++    {
++    case ELAN_LEGACY_SCAN_MATCH:
++      fpi_ssm_next_state (self->task_ssm);
++      return;
++
++    case ELAN_LEGACY_SCAN_NO_MATCH:
++      report_match (self, NULL, NULL);
++      break;
++
++    case ELAN_LEGACY_SCAN_RETRY_CENTER:
++      report_match (self, NULL, fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER));
++      break;
++
++    case ELAN_LEGACY_SCAN_RETRY:
++      report_match (self, NULL, fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL));
++      break;
++    }
++
++  fpi_ssm_mark_completed (self->task_ssm);
++}
++
++static void
++identify_info_cb (FpiDeviceElanmocLegacy *self, const guint8 *reply, gsize len, GError *error)
++{
++  const guint8 *uid = NULL;
++  gsize uid_len = 0;
++  FpPrint *scanned = NULL;
++
++  if (!error)
++    elan_legacy_parse_info (reply, len, &uid, &uid_len, &error);
++
++  if (error)
++    {
++      fpi_ssm_mark_failed (self->task_ssm, error);
++      return;
++    }
++
++  if (uid)
++    {
++      scanned = fp_print_new (FP_DEVICE (self));
++      print_set_identity (scanned, uid, uid_len);
++    }
++  else
++    {
++      fp_info ("Matched slot %u holds a record that libfprint did not create", self->slot);
++    }
++
++  report_match (self, scanned, NULL);
++  fpi_ssm_mark_completed (self->task_ssm);
++}
++
++static void
++identify_run_state (FpiSsm *ssm, FpDevice *device)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++  ElanLegacyFrame frame;
++
++  self->task_ssm = ssm;
++
++  switch (fpi_ssm_get_cur_state (ssm))
++    {
++    case IDENTIFY_INIT:
++      if (!self->needs_init)
++        {
++          fpi_ssm_next_state (ssm);
++          break;
++        }
++      self->needs_init = FALSE;
++      start_init (self, ssm);
++      break;
++
++    case IDENTIFY_COUNT:
++      if (task_cancelled (self))
++        {
++          fpi_ssm_mark_failed (ssm, cancelled_error ());
++          break;
++        }
++      exchange_command (self, ELAN_LEGACY_OP_COUNT, 2, count_cb);
++      break;
++
++    case IDENTIFY_MODE:
++      if (self->count == 0)
++        {
++          report_match (self, NULL, NULL);
++          fpi_ssm_mark_completed (ssm);
++          break;
++        }
++      elan_legacy_frame_mode (&frame);
++      exchange_checked (self, &frame, 2, elan_legacy_parse_ack);
++      break;
++
++    case IDENTIFY_DRAIN:
++      start_drain (self);
++      break;
++
++    case IDENTIFY_SCAN:
++      if (self->suspend_requested && !task_cancelled (self))
++        {
++          suspend_park (self);
++          break;
++        }
++      elan_legacy_frame_command (&frame, ELAN_LEGACY_OP_IDENTIFY);
++      start_scan (self, &frame, identify_scan_cb);
++      break;
++
++    case IDENTIFY_INFO:
++      elan_legacy_frame_info (&frame, self->slot);
++      exchange (self, &frame, EXCHANGE_COMMAND, ELAN_LEGACY_REPLY_MAX, identify_info_cb);
++      break;
++    }
++}
++
++static void
++elanmoc_legacy_identify (FpDevice *device)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++
++  self->task_ssm = fpi_ssm_new (device, identify_run_state, IDENTIFY_NUM_STATES);
++  fpi_ssm_start (self->task_ssm, task_done);
++}
++
++/* Enroll */
++
++static void
++enroll_scan_cb (FpiDeviceElanmocLegacy *self, const guint8 *reply, gsize len, GError *error)
++{
++  gboolean accepted = FALSE;
++
++  if (error && scan_interrupted (self, error))
++    return;
++
++  if (!error)
++    elan_legacy_parse_enroll (reply, len, &accepted, &error);
++
++  if (error)
++    {
++      fpi_ssm_mark_failed (self->task_ssm, error);
++      return;
++    }
++
++  if (!accepted)
++    {
++      fpi_device_enroll_progress (FP_DEVICE (self), self->stage, NULL,
++                                  fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER));
++      fpi_ssm_jump_to_state (self->task_ssm, ENROLL_SCAN);
++      return;
++    }
++
++  self->stage++;
++  fpi_device_enroll_progress (FP_DEVICE (self), self->stage, NULL, NULL);
++
++  if (self->stage < ELAN_LEGACY_ENROLL_STAGES)
++    fpi_ssm_jump_to_state (self->task_ssm, ENROLL_SCAN);
++  else
++    fpi_ssm_next_state (self->task_ssm);
++}
++
++static void
++enroll_run_state (FpiSsm *ssm, FpDevice *device)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++  ElanLegacyFrame frame;
++  GError *error = NULL;
++
++  self->task_ssm = ssm;
++
++  switch (fpi_ssm_get_cur_state (ssm))
++    {
++    case ENROLL_COUNT:
++      exchange_command (self, ELAN_LEGACY_OP_COUNT, 2, count_cb);
++      break;
++
++    case ENROLL_DRAIN:
++      if (self->count >= ELAN_LEGACY_MAX_PRINTS)
++        {
++          fpi_ssm_mark_failed (ssm, fpi_device_error_new (FP_DEVICE_ERROR_DATA_FULL));
++          break;
++        }
++      start_drain (self);
++      break;
++
++    case ENROLL_SCAN:
++      elan_legacy_frame_enroll (&frame, self->count, self->stage);
++      start_scan (self, &frame, enroll_scan_cb);
++      break;
++
++    case ENROLL_COMMIT:
++      if (!elan_legacy_frame_identity (&frame, ELAN_LEGACY_OP_COMMIT,
++                                       self->uid, self->uid_len, &error))
++        {
++          fpi_ssm_mark_failed (ssm, error);
++          break;
++        }
++      exchange_checked (self, &frame, 2, elan_legacy_parse_ack);
++      break;
++    }
++}
++
++static void
++elanmoc_legacy_enroll (FpDevice *device)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++  g_autofree gchar *user_id = NULL;
++  FpPrint *print = NULL;
++  gsize user_id_len;
++
++  fpi_device_get_enroll_data (device, &print);
++  user_id = fpi_print_generate_user_id (print);
++  user_id_len = strlen (user_id);
++
++  if (!elan_legacy_uid_valid ((const guint8 *) user_id, user_id_len))
++    {
++      fpi_device_enroll_complete (device, NULL,
++                                  fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
++                                                            "Print identity is too long"));
++      return;
++    }
++
++  print_set_identity (print, (const guint8 *) user_id, user_id_len);
++  memcpy (self->uid, user_id, user_id_len);
++  self->uid_len = user_id_len;
++
++  self->stage = 0;
++  self->task_ssm = fpi_ssm_new (device, enroll_run_state, ENROLL_NUM_STATES);
++  fpi_ssm_start (self->task_ssm, task_done);
++}
++
++/* Delete */
++
++static void
++delete_run_state (FpiSsm *ssm, FpDevice *device)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++  ElanLegacyFrame frame;
++  GError *error = NULL;
++
++  self->task_ssm = ssm;
++
++  switch (fpi_ssm_get_cur_state (ssm))
++    {
++    case DELETE_COUNT_BEFORE:
++    case DELETE_COUNT_AFTER:
++      exchange_command (self, ELAN_LEGACY_OP_COUNT, 2, count_cb);
++      break;
++
++    case DELETE_SEND:
++      if (self->count == 0)
++        {
++          fpi_ssm_mark_failed (ssm, fpi_device_error_new (FP_DEVICE_ERROR_DATA_NOT_FOUND));
++          break;
++        }
++      self->count_before = self->count;
++      if (!elan_legacy_frame_identity (&frame, ELAN_LEGACY_OP_DELETE,
++                                       self->uid, self->uid_len, &error))
++        {
++          fpi_ssm_mark_failed (ssm, error);
++          break;
++        }
++      exchange_checked (self, &frame, 2, elan_legacy_parse_delete);
++      break;
++
++    case DELETE_CHECK:
++      if (self->count + 1 != self->count_before)
++        {
++          fpi_ssm_mark_failed (ssm, fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                              "Print count went from %u to %u on delete",
++                                                              self->count_before, self->count));
++          break;
++        }
++      fpi_ssm_mark_completed (ssm);
++      break;
++    }
++}
++
++static void
++elanmoc_legacy_delete (FpDevice *device)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++  FpPrint *print = NULL;
++  GError *error = NULL;
++
++  fpi_device_get_delete_data (device, &print);
++  if (!print_get_uid (print, self->uid, &self->uid_len, &error))
++    {
++      fpi_device_delete_complete (device, error);
++      return;
++    }
++
++  self->task_ssm = fpi_ssm_new (device, delete_run_state, DELETE_NUM_STATES);
++  fpi_ssm_start (self->task_ssm, task_done);
++}
++
++/* Clear storage */
++
++static void
++clear_run_state (FpiSsm *ssm, FpDevice *device)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++  ElanLegacyFrame frame;
++
++  self->task_ssm = ssm;
++
++  switch (fpi_ssm_get_cur_state (ssm))
++    {
++    case CLEAR_SEND:
++      elan_legacy_frame_command (&frame, ELAN_LEGACY_OP_CLEAR);
++      exchange_checked (self, &frame, 2, elan_legacy_parse_ack);
++      break;
++
++    case CLEAR_INIT:
++      start_init (self, ssm);
++      break;
++
++    case CLEAR_CHECK:
++      if (self->count != 0)
++        {
++          fpi_ssm_mark_failed (ssm, fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                              "%u prints remain after clearing the sensor",
++                                                              self->count));
++          break;
++        }
++      fpi_ssm_mark_completed (ssm);
++      break;
++    }
++}
++
++static void
++elanmoc_legacy_clear_storage (FpDevice *device)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++
++  self->task_ssm = fpi_ssm_new (device, clear_run_state, CLEAR_NUM_STATES);
++  fpi_ssm_start (self->task_ssm, task_done);
++}
++
++/* Cancel, suspend and resume */
++
++static void
++elanmoc_legacy_cancel (FpDevice *device)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++
++  if (self->scanning)
++    g_cancellable_cancel (self->scan_cancellable);
++}
++
++/*
++ * Verification survives suspend: the scan in progress is aborted, or the
++ * state machine stops before its next scan. Resume initializes the sensor
++ * again and starts over. Other actions are short or need a finger
++ * throughout, so they are cancelled.
++ */
++static void
++elanmoc_legacy_suspend (FpDevice *device)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++  FpiDeviceAction action = fpi_device_get_current_action (device);
++
++  if (action != FPI_DEVICE_ACTION_VERIFY && action != FPI_DEVICE_ACTION_IDENTIFY)
++    {
++      fpi_device_suspend_complete (device, fpi_device_error_new (FP_DEVICE_ERROR_NOT_SUPPORTED));
++      return;
++    }
++
++  self->suspend_requested = TRUE;
++  if (self->scanning)
++    g_cancellable_cancel (self->scan_cancellable);
++}
++
++static void
++elanmoc_legacy_resume (FpDevice *device)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
++
++  fpi_device_resume_complete (device, NULL);
++
++  if (!self->suspended)
++    return;
++
++  self->suspended = FALSE;
++  if (task_cancelled (self))
++    {
++      fpi_ssm_mark_failed (self->task_ssm, cancelled_error ());
++      return;
++    }
++
++  self->needs_init = TRUE;
++  fpi_ssm_jump_to_state (self->task_ssm, IDENTIFY_INIT);
++}
++
++/* Device */
++
++static void
++elanmoc_legacy_probe (FpDevice *device)
++{
++  fpi_device_probe_complete (device, NULL, NULL, NULL);
++}
++
++static void
++fpi_device_elanmoc_legacy_dispose (GObject *object)
++{
++  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (object);
++
++  g_clear_object (&self->scan_cancellable);
++
++  G_OBJECT_CLASS (fpi_device_elanmoc_legacy_parent_class)->dispose (object);
++}
++
++static void
++fpi_device_elanmoc_legacy_init (FpiDeviceElanmocLegacy *self)
++{
++}
++
++static void
++fpi_device_elanmoc_legacy_class_init (FpiDeviceElanmocLegacyClass *klass)
++{
++  GObjectClass *object_class = G_OBJECT_CLASS (klass);
++  FpDeviceClass *dev_class = FP_DEVICE_CLASS (klass);
++
++  object_class->dispose = fpi_device_elanmoc_legacy_dispose;
++
++  dev_class->id = FP_COMPONENT;
++  dev_class->full_name = "ELAN MOC Sensor (legacy protocol)";
++  dev_class->type = FP_DEVICE_TYPE_USB;
++  dev_class->scan_type = FP_SCAN_TYPE_PRESS;
++  dev_class->id_table = id_table;
++  dev_class->nr_enroll_stages = ELAN_LEGACY_ENROLL_STAGES;
++  dev_class->temp_hot_seconds = -1;
++
++  dev_class->probe = elanmoc_legacy_probe;
++  dev_class->open = elanmoc_legacy_open;
++  dev_class->close = elanmoc_legacy_close;
++  dev_class->verify = elanmoc_legacy_identify;
++  dev_class->identify = elanmoc_legacy_identify;
++  dev_class->enroll = elanmoc_legacy_enroll;
++  dev_class->delete = elanmoc_legacy_delete;
++  dev_class->clear_storage = elanmoc_legacy_clear_storage;
++  dev_class->cancel = elanmoc_legacy_cancel;
++  dev_class->suspend = elanmoc_legacy_suspend;
++  dev_class->resume = elanmoc_legacy_resume;
++
++  fpi_device_class_auto_initialize_features (dev_class);
++}
+diff --git a/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.h b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.h
+new file mode 100644
+index 0000000..42d4596
+--- /dev/null
++++ b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.h
+@@ -0,0 +1,32 @@
++/*
++ * ELAN 04f3:0c5e (firmware 0x3014) match-on-chip driver for libfprint
++ * Copyright (C) 2026 Khatai Huseynzada
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#pragma once
++
++#include "fpi-device.h"
++
++#define ELAN_LEGACY_RESET_DELAY_MS 2000
++#define ELAN_LEGACY_CMD_TIMEOUT_MS 5000
++#define ELAN_LEGACY_DRAIN_TIMEOUT_MS 20
++#define ELAN_LEGACY_DRAIN_MAX 16
++#define ELAN_LEGACY_READY_RETRIES 500
++#define ELAN_LEGACY_EMPTY_READS_MAX 3
++
++G_DECLARE_FINAL_TYPE (FpiDeviceElanmocLegacy, fpi_device_elanmoc_legacy, FPI,
++                      DEVICE_ELANMOC_LEGACY, FpDevice)
+diff --git a/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.c b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.c
+new file mode 100644
+index 0000000..5d1efbe
+--- /dev/null
++++ b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.c
+@@ -0,0 +1,382 @@
++/*
++ * ELAN 04f3:0c5e (firmware 0x3014) match-on-chip protocol
++ * Copyright (C) 2026 Khatai Huseynzada
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include <string.h>
++
++#include "fp-device.h"
++#include "fp-print.h"
++#include "elanmoc_legacy_proto.h"
++
++#define REPLY_OK 0x40
++#define STATUS_READY 0x03
++#define STATUS_NO_MATCH 0xfd
++#define STATUS_NOT_FOUND 0xfe
++#define STATUS_TOO_HIGH 0x41
++#define STATUS_TOO_RIGHT 0x44
++
++/* Identity frame: header, four zero bytes, UID length, UID, zero padding. */
++#define IDENTITY_HEADER 3
++#define IDENTITY_LEN_OFFSET 7
++#define IDENTITY_UID_OFFSET 8
++
++/* INFO reply: 40 00, then the identity body as committed. */
++#define INFO_LEN_OFFSET 6
++#define INFO_UID_OFFSET 7
++
++G_STATIC_ASSERT (INFO_UID_OFFSET + ELAN_LEGACY_UID_MAX <= ELAN_LEGACY_INFO_SHORT);
++G_STATIC_ASSERT (IDENTITY_UID_OFFSET + ELAN_LEGACY_UID_MAX <= ELAN_LEGACY_FRAME_MAX);
++
++static gboolean
++all_bytes (const guint8 *data, gsize len, guint8 value)
++{
++  gsize i;
++
++  for (i = 0; i < len; i++)
++    if (data[i] != value)
++      return FALSE;
++  return TRUE;
++}
++
++static gboolean
++check_reply (const guint8 *reply, gsize len, gsize expected, GError **error)
++{
++  if (len != expected || reply[0] != REPLY_OK)
++    {
++      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
++                   "Unexpected reply (%zu bytes, first byte 0x%02x)",
++                   len, len > 0 ? reply[0] : 0);
++      return FALSE;
++    }
++  return TRUE;
++}
++
++static void
++frame_set (ElanLegacyFrame *frame, const guint8 *bytes, gsize len)
++{
++  memset (frame, 0, sizeof (*frame));
++  memcpy (frame->data, bytes, len);
++  frame->len = len;
++}
++
++void
++elan_legacy_frame_command (ElanLegacyFrame *frame, ElanLegacyOp op)
++{
++  const guint8 bytes[] = { 0x40, 0xff, (guint8) op };
++
++  frame_set (frame, bytes, sizeof (bytes));
++}
++
++void
++elan_legacy_frame_firmware (ElanLegacyFrame *frame)
++{
++  const guint8 bytes[] = { 0x40, 0x19 };
++
++  frame_set (frame, bytes, sizeof (bytes));
++}
++
++void
++elan_legacy_frame_dimensions (ElanLegacyFrame *frame)
++{
++  const guint8 bytes[] = { 0x00, 0x0c };
++
++  frame_set (frame, bytes, sizeof (bytes));
++}
++
++void
++elan_legacy_frame_mode (ElanLegacyFrame *frame)
++{
++  const guint8 bytes[] = { 0x40, 0xff, ELAN_LEGACY_OP_MODE, 0x03 };
++
++  frame_set (frame, bytes, sizeof (bytes));
++}
++
++void
++elan_legacy_frame_info (ElanLegacyFrame *frame, guint slot)
++{
++  const guint8 bytes[] = { 0x40, 0xff, ELAN_LEGACY_OP_INFO, (guint8) slot };
++
++  g_return_if_fail (slot < ELAN_LEGACY_MAX_PRINTS);
++  frame_set (frame, bytes, sizeof (bytes));
++}
++
++/* The firmware picks a free slot itself; byte 3 carries the active count. */
++void
++elan_legacy_frame_enroll (ElanLegacyFrame *frame, guint count, guint stage)
++{
++  const guint8 bytes[] = {
++    0x40, 0xff, ELAN_LEGACY_OP_ENROLL, (guint8) count, ELAN_LEGACY_ENROLL_STAGES, (guint8) stage, 0x00
++  };
++
++  g_return_if_fail (count < ELAN_LEGACY_MAX_PRINTS);
++  g_return_if_fail (stage < ELAN_LEGACY_ENROLL_STAGES);
++  frame_set (frame, bytes, sizeof (bytes));
++}
++
++gboolean
++elan_legacy_frame_identity (ElanLegacyFrame *frame,
++                            ElanLegacyOp     op,
++                            const guint8    *uid,
++                            gsize            uid_len,
++                            GError         **error)
++{
++  const guint8 header[] = { 0x40, 0xff, (guint8) op };
++
++  g_return_val_if_fail (op == ELAN_LEGACY_OP_COMMIT || op == ELAN_LEGACY_OP_DELETE, FALSE);
++
++  if (!elan_legacy_uid_valid (uid, uid_len))
++    {
++      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID,
++                           "Print identity is not a valid libfprint identity");
++      return FALSE;
++    }
++
++  frame_set (frame, header, sizeof (header));
++  frame->data[IDENTITY_LEN_OFFSET] = (guint8) uid_len;
++  memcpy (frame->data + IDENTITY_UID_OFFSET, uid, uid_len);
++  frame->len = ELAN_LEGACY_FRAME_MAX;
++
++  return TRUE;
++}
++
++/* FP1-YYYYMMDD-F-XXXXXXXX-user, as produced by fpi_print_generate_user_id(). */
++gboolean
++elan_legacy_uid_valid (const guint8 *uid, gsize uid_len)
++{
++  guint date = 0;
++  gint finger;
++  gsize i;
++
++  if (uid == NULL || uid_len < ELAN_LEGACY_UID_MIN || uid_len > ELAN_LEGACY_UID_MAX)
++    return FALSE;
++  if (memcmp (uid, "FP1-", 4) != 0 || memchr (uid, '\0', uid_len) != NULL)
++    return FALSE;
++  if (!g_utf8_validate ((const gchar *) uid, uid_len, NULL))
++    return FALSE;
++  if (uid[12] != '-' || uid[14] != '-' || uid[23] != '-')
++    return FALSE;
++
++  for (i = 4; i < 12; i++)
++    {
++      if (!g_ascii_isdigit (uid[i]))
++        return FALSE;
++      date = date * 10 + (uid[i] - '0');
++    }
++  for (i = 15; i < 23; i++)
++    if (!g_ascii_isxdigit (uid[i]))
++      return FALSE;
++
++  finger = g_ascii_xdigit_value (uid[13]);
++  if (finger < FP_FINGER_FIRST || finger > FP_FINGER_LAST)
++    return FALSE;
++
++  return date == 0 || g_date_valid_dmy ((GDateDay) (date % 100),
++                                        (GDateMonth) ((date / 100) % 100),
++                                        (GDateYear) (date / 10000));
++}
++
++gboolean
++elan_legacy_parse_ready (const guint8 *reply, gsize len, gboolean *ready, GError **error)
++{
++  if (!check_reply (reply, len, 2, error))
++    return FALSE;
++
++  *ready = reply[1] == STATUS_READY;
++  return TRUE;
++}
++
++gboolean
++elan_legacy_parse_ack (const guint8 *reply, gsize len, GError **error)
++{
++  if (!check_reply (reply, len, 2, error))
++    return FALSE;
++
++  if (reply[1] != 0x00)
++    {
++      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
++                   "Command refused with status 0x%02x", reply[1]);
++      return FALSE;
++    }
++  return TRUE;
++}
++
++/* The firmware reply is the only one without the 0x40 prefix. */
++gboolean
++elan_legacy_parse_firmware (const guint8 *reply, gsize len, GError **error)
++{
++  guint version;
++
++  if (len != 2)
++    {
++      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
++                   "Unexpected firmware reply (%zu bytes)", len);
++      return FALSE;
++    }
++
++  version = (reply[0] << 8) | reply[1];
++  if (version != ELAN_LEGACY_FIRMWARE)
++    {
++      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED,
++                   "Firmware %04x is not supported", version);
++      return FALSE;
++    }
++  return TRUE;
++}
++
++gboolean
++elan_legacy_parse_dimensions (const guint8 *reply, gsize len, GError **error)
++{
++  const guint8 expected[] = { ELAN_LEGACY_SENSOR_SIZE, 0x00, ELAN_LEGACY_SENSOR_SIZE, 0x00 };
++
++  if (len != sizeof (expected) || memcmp (reply, expected, sizeof (expected)) != 0)
++    {
++      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED,
++                           "Sensor dimensions are not supported");
++      return FALSE;
++    }
++  return TRUE;
++}
++
++gboolean
++elan_legacy_parse_count (const guint8 *reply, gsize len, guint *count, GError **error)
++{
++  if (!check_reply (reply, len, 2, error))
++    return FALSE;
++
++  if (reply[1] > ELAN_LEGACY_MAX_PRINTS)
++    {
++      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
++                   "Invalid enrolled print count %u", reply[1]);
++      return FALSE;
++    }
++
++  *count = reply[1];
++  return TRUE;
++}
++
++gboolean
++elan_legacy_parse_scan (const guint8         *reply,
++                        gsize                 len,
++                        ElanLegacyScanResult *result,
++                        guint                *slot,
++                        GError              **error)
++{
++  if (!check_reply (reply, len, 2, error))
++    return FALSE;
++
++  *slot = 0;
++  if (reply[1] < ELAN_LEGACY_MAX_PRINTS)
++    {
++      *result = ELAN_LEGACY_SCAN_MATCH;
++      *slot = reply[1];
++    }
++  else if (reply[1] == STATUS_NO_MATCH)
++    {
++      *result = ELAN_LEGACY_SCAN_NO_MATCH;
++    }
++  else if (reply[1] >= STATUS_TOO_HIGH && reply[1] <= STATUS_TOO_RIGHT)
++    {
++      *result = ELAN_LEGACY_SCAN_RETRY_CENTER;
++    }
++  else
++    {
++      *result = ELAN_LEGACY_SCAN_RETRY;
++    }
++  return TRUE;
++}
++
++gboolean
++elan_legacy_parse_enroll (const guint8 *reply, gsize len, gboolean *accepted, GError **error)
++{
++  if (!check_reply (reply, len, 2, error))
++    return FALSE;
++
++  *accepted = reply[1] == 0x00;
++  return TRUE;
++}
++
++gboolean
++elan_legacy_parse_delete (const guint8 *reply, gsize len, GError **error)
++{
++  if (!check_reply (reply, len, 2, error))
++    return FALSE;
++
++  if (reply[1] == STATUS_NOT_FOUND)
++    {
++      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_NOT_FOUND,
++                           "Print is not stored on the sensor");
++      return FALSE;
++    }
++  if (reply[1] != 0x00)
++    {
++      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
++                   "Delete refused with status 0x%02x", reply[1]);
++      return FALSE;
++    }
++  return TRUE;
++}
++
++/*
++ * On success *uid points into @reply. It is NULL when the matched record was
++ * not written by this driver (for example by Windows); such a record must not
++ * authenticate anyone.
++ */
++gboolean
++elan_legacy_parse_info (const guint8  *reply,
++                        gsize          len,
++                        const guint8 **uid,
++                        gsize         *uid_len,
++                        GError       **error)
++{
++  const guint8 zeros[4] = { 0 };
++  gsize length;
++
++  *uid = NULL;
++  *uid_len = 0;
++
++  if ((len != ELAN_LEGACY_INFO_SHORT && len != ELAN_LEGACY_REPLY_MAX) ||
++      reply[0] != REPLY_OK || reply[1] != 0x00)
++    {
++      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
++                   "Unexpected print info reply (%zu bytes)", len);
++      return FALSE;
++    }
++
++  if (all_bytes (reply + 2, len - 2, 0x00) || all_bytes (reply + 2, len - 2, 0xff))
++    {
++      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
++                           "Matched slot holds no print identity");
++      return FALSE;
++    }
++
++  if (memcmp (reply + 2, zeros, sizeof (zeros)) != 0 ||
++      memcmp (reply + INFO_UID_OFFSET, "FP1-", 4) != 0)
++    return TRUE;
++
++  length = reply[INFO_LEN_OFFSET];
++  if (!elan_legacy_uid_valid (reply + INFO_UID_OFFSET, length))
++    {
++      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
++                           "Malformed libfprint identity in print info");
++      return FALSE;
++    }
++
++  *uid = reply + INFO_UID_OFFSET;
++  *uid_len = length;
++  return TRUE;
++}
+diff --git a/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.h b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.h
+new file mode 100644
+index 0000000..3aac21b
+--- /dev/null
++++ b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.h
+@@ -0,0 +1,117 @@
++/*
++ * ELAN 04f3:0c5e (firmware 0x3014) match-on-chip protocol
++ * Copyright (C) 2026 Khatai Huseynzada
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#pragma once
++
++#include <glib.h>
++
++#define ELAN_LEGACY_EP_CMD_OUT 0x01
++#define ELAN_LEGACY_EP_CMD_IN 0x83
++#define ELAN_LEGACY_EP_SCAN_IN 0x84
++
++#define ELAN_LEGACY_FIRMWARE 0x3014
++#define ELAN_LEGACY_SENSOR_SIZE 0x4f
++#define ELAN_LEGACY_MAX_PRINTS 10
++#define ELAN_LEGACY_ENROLL_STAGES 9
++#define ELAN_LEGACY_UID_MIN 24
++#define ELAN_LEGACY_UID_MAX 57
++
++#define ELAN_LEGACY_FRAME_MAX 72
++#define ELAN_LEGACY_REPLY_MAX 71
++#define ELAN_LEGACY_INFO_SHORT 64
++
++typedef enum {
++  ELAN_LEGACY_OP_READY = 0x00,
++  ELAN_LEGACY_OP_ENROLL = 0x01,
++  ELAN_LEGACY_OP_ABORT = 0x02,
++  ELAN_LEGACY_OP_IDENTIFY = 0x03,
++  ELAN_LEGACY_OP_COUNT = 0x04,
++  ELAN_LEGACY_OP_COMMIT = 0x11,
++  ELAN_LEGACY_OP_INFO = 0x12,
++  ELAN_LEGACY_OP_DELETE = 0x13,
++  ELAN_LEGACY_OP_MODE = 0x14,
++  ELAN_LEGACY_OP_CLEAR = 0x98,
++} ElanLegacyOp;
++
++typedef struct
++{
++  guint8 data[ELAN_LEGACY_FRAME_MAX];
++  gsize  len;
++} ElanLegacyFrame;
++
++typedef enum {
++  ELAN_LEGACY_SCAN_MATCH,
++  ELAN_LEGACY_SCAN_NO_MATCH,
++  ELAN_LEGACY_SCAN_RETRY_CENTER,
++  ELAN_LEGACY_SCAN_RETRY,
++} ElanLegacyScanResult;
++
++void     elan_legacy_frame_command (ElanLegacyFrame *frame,
++                                    ElanLegacyOp     op);
++void     elan_legacy_frame_firmware (ElanLegacyFrame *frame);
++void     elan_legacy_frame_dimensions (ElanLegacyFrame *frame);
++void     elan_legacy_frame_mode (ElanLegacyFrame *frame);
++void     elan_legacy_frame_info (ElanLegacyFrame *frame,
++                                 guint            slot);
++void     elan_legacy_frame_enroll (ElanLegacyFrame *frame,
++                                   guint            count,
++                                   guint            stage);
++gboolean elan_legacy_frame_identity (ElanLegacyFrame *frame,
++                                     ElanLegacyOp     op,
++                                     const guint8    *uid,
++                                     gsize            uid_len,
++                                     GError         **error);
++
++gboolean elan_legacy_uid_valid (const guint8 *uid,
++                                gsize         uid_len);
++
++gboolean elan_legacy_parse_ready (const guint8 *reply,
++                                  gsize         len,
++                                  gboolean     *ready,
++                                  GError      **error);
++gboolean elan_legacy_parse_ack (const guint8 *reply,
++                                gsize         len,
++                                GError      **error);
++gboolean elan_legacy_parse_firmware (const guint8 *reply,
++                                     gsize         len,
++                                     GError      **error);
++gboolean elan_legacy_parse_dimensions (const guint8 *reply,
++                                       gsize         len,
++                                       GError      **error);
++gboolean elan_legacy_parse_count (const guint8 *reply,
++                                  gsize         len,
++                                  guint        *count,
++                                  GError      **error);
++gboolean elan_legacy_parse_scan (const guint8         *reply,
++                                 gsize                 len,
++                                 ElanLegacyScanResult *result,
++                                 guint                *slot,
++                                 GError              **error);
++gboolean elan_legacy_parse_enroll (const guint8 *reply,
++                                   gsize         len,
++                                   gboolean     *accepted,
++                                   GError      **error);
++gboolean elan_legacy_parse_delete (const guint8 *reply,
++                                   gsize         len,
++                                   GError      **error);
++gboolean elan_legacy_parse_info (const guint8  *reply,
++                                 gsize          len,
++                                 const guint8 **uid,
++                                 gsize         *uid_len,
++                                 GError       **error);
+diff --git a/libfprint/fprint-list-udev-hwdb.c b/libfprint/fprint-list-udev-hwdb.c
+index 539f3e6..d5e37dc 100644
+--- a/libfprint/fprint-list-udev-hwdb.c
++++ b/libfprint/fprint-list-udev-hwdb.c
+@@ -44,7 +44,6 @@ static const FpIdEntry allowlist_id_table[] = {
+   { .vid = 0x04f3, .pid = 0x0c4c },
+   { .vid = 0x04f3, .pid = 0x0c57 },
+   { .vid = 0x04f3, .pid = 0x0c5a },
+-  { .vid = 0x04f3, .pid = 0x0c5e },
+   { .vid = 0x04f3, .pid = 0x0c60 },
+   { .vid = 0x04f3, .pid = 0x0c6c },
+   { .vid = 0x04f3, .pid = 0x0c70 },
+diff --git a/libfprint/meson.build b/libfprint/meson.build
+index f11533c..cfb9097 100644
+--- a/libfprint/meson.build
++++ b/libfprint/meson.build
+@@ -121,6 +121,8 @@ driver_sources = {
+     'vfs0050' : files('drivers/vfs0050.c'),
+     'elan' : files('drivers/elan.c'),
+     'elanmoc' : files('drivers/elanmoc/elanmoc.c'),
++    'elanmoc_legacy' : files('drivers/elanmoc_legacy/elanmoc_legacy.c',
++                             'drivers/elanmoc_legacy/elanmoc_legacy_proto.c'),
+     'elanspi' : files('drivers/elanspi.c'),
+     'nb1010' : files('drivers/nb1010.c'),
+     'virtual_image' : files('drivers/virtual-image.c'),
+diff --git a/meson.build b/meson.build
+index ab09dc1..9ede8b8 100644
+--- a/meson.build
++++ b/meson.build
+@@ -136,6 +136,7 @@ drivers_info = {
+     'synaptics': {},
+     'elan': { 'endian_dependent': true },
+     'elanmoc': {},
++    'elanmoc_legacy': {},
+     'uru4000': { 'helper': ['openssl'] },
+     'upektc': {},
+     'upeksonly': {},
+@@ -330,6 +331,9 @@ if get_option('gtk-examples')
+ endif
+ 
+ subdir('data')
++if 'elanmoc_legacy' in drivers
++    subdir('tools')
++endif
+ subdir('tests')
+ 
+ subdir('examples')
+diff --git a/tests/elanmoc_legacy/harness.c b/tests/elanmoc_legacy/harness.c
+new file mode 100644
+index 0000000..68be87a
+--- /dev/null
++++ b/tests/elanmoc_legacy/harness.c
+@@ -0,0 +1,704 @@
++/*
++ * Scripted USB harness for the ELAN 04f3:0c5e driver tests
++ * Copyright (C) 2026 Khatai Huseynzada
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include <json-glib/json-glib.h>
++#include <libusb.h>
++
++#include "harness.h"
++#include "drivers/elanmoc_legacy/elanmoc_legacy.h"
++#include "drivers/elanmoc_legacy/elanmoc_legacy_proto.h"
++
++#define WAIT_LIMIT_S 10
++
++typedef enum {
++  STEP_OUT,
++  STEP_OUT_IDENTITY,
++  STEP_REPLY,
++  STEP_SCAN,
++  STEP_DRAIN,
++  STEP_RESET,
++  STEP_CLAIM,
++  STEP_RELEASE,
++} StepKind;
++
++typedef struct
++{
++  StepKind kind;
++  guint8   bytes[ELAN_LEGACY_FRAME_MAX];
++  gsize    len;
++  gint     error;
++  gboolean hold;
++  StepHook hook;
++  gpointer hook_data;
++} Step;
++
++static GArray *script;
++static guint next_step;
++
++static gint64 reset_time;
++static gchar *identity;
++static GTask *held_task;
++static guint8 *held_buffer;
++static gsize held_length;
++
++/* Physical USB must never be touched by these tests. */
++G_GNUC_NORETURN int
++libusb_init (libusb_context **context)
++{
++  g_error ("libusb_init() called from an offline test");
++}
++
++static gsize
++parse_hex (const char *hex, guint8 *out, gsize max)
++{
++  g_auto(GStrv) parts = g_strsplit (hex, " ", -1);
++  gsize n = 0;
++
++  for (gchar **part = parts; *part; part++)
++    {
++      gchar *end = NULL;
++      guint64 value;
++
++      if (**part == '\0')
++        continue;
++      g_assert_cmpuint (n, <, max);
++      value = g_ascii_strtoull (*part, &end, 16);
++      g_assert_true (*end == '\0' && value <= 0xff);
++      out[n++] = value;
++    }
++  return n;
++}
++
++static gchar *
++format_hex (const guint8 *data, gsize len)
++{
++  GString *str = g_string_new (NULL);
++
++  for (gsize i = 0; i < len; i++)
++    g_string_append_printf (str, i ? " %02x" : "%02x", data[i]);
++  return g_string_free (str, FALSE);
++}
++
++static Step *
++add_step (StepKind kind, const char *hex)
++{
++  Step step = { .kind = kind };
++
++  if (!script)
++    script = g_array_new (FALSE, FALSE, sizeof (Step));
++  if (hex)
++    step.len = parse_hex (hex, step.bytes, sizeof (step.bytes));
++  g_array_append_val (script, step);
++  return &g_array_index (script, Step, script->len - 1);
++}
++
++void
++expect_out (const char *hex)
++{
++  add_step (STEP_OUT, hex);
++}
++
++void
++expect_out_identity (guint8 op)
++{
++  add_step (STEP_OUT_IDENTITY, NULL)->bytes[0] = op;
++}
++
++const char *
++captured_identity (void)
++{
++  return identity;
++}
++
++gchar *
++identity_hex (guint8 op, const char *uid)
++{
++  guint8 frame[ELAN_LEGACY_FRAME_MAX] = { 0x40, 0xff, op };
++  gsize uid_len = strlen (uid);
++
++  g_assert_cmpuint (uid_len, <=, ELAN_LEGACY_UID_MAX);
++  frame[7] = uid_len;
++  memcpy (frame + 8, uid, uid_len);
++  return format_hex (frame, sizeof (frame));
++}
++
++static void
++check_identity (const Step *step, const guint8 *frame, gsize len)
++{
++  const guint8 header[] = { 0x40, 0xff, step->bytes[0], 0x00, 0x00, 0x00, 0x00 };
++  gsize uid_len;
++
++  g_assert_cmpuint (len, ==, ELAN_LEGACY_FRAME_MAX);
++  g_assert_cmpmem (frame, sizeof (header), header, sizeof (header));
++  uid_len = frame[7];
++  g_assert_true (elan_legacy_uid_valid (frame + 8, uid_len));
++  for (gsize i = 8 + uid_len; i < len; i++)
++    g_assert_cmpuint (frame[i], ==, 0);
++
++  g_free (identity);
++  identity = g_strndup ((const gchar *) frame + 8, uid_len);
++}
++
++void
++expect_out_error (const char *hex, gint code)
++{
++  add_step (STEP_OUT, hex)->error = code;
++}
++
++void
++expect_reply (const char *hex)
++{
++  add_step (STEP_REPLY, hex);
++}
++
++void
++expect_reply_error (gint code)
++{
++  add_step (STEP_REPLY, NULL)->error = code;
++}
++
++void
++expect_reply_info (const char *uid, gsize len)
++{
++  Step *step = add_step (STEP_REPLY, "40 00");
++  gsize uid_len = strlen (uid);
++
++  g_assert_cmpuint (7 + uid_len, <=, len);
++  g_assert_cmpuint (len, <=, sizeof (step->bytes));
++  step->bytes[6] = uid_len;
++  memcpy (step->bytes + 7, uid, uid_len);
++  step->len = len;
++}
++
++void
++expect_scan (const char *hex)
++{
++  add_step (STEP_SCAN, hex);
++}
++
++void
++expect_scan_hold (void)
++{
++  add_step (STEP_SCAN, NULL)->hold = TRUE;
++}
++
++void
++expect_scan_error (gint code)
++{
++  add_step (STEP_SCAN, NULL)->error = code;
++}
++
++void
++expect_reset (void)
++{
++  add_step (STEP_RESET, NULL);
++}
++
++void
++expect_reset_error (gint code)
++{
++  add_step (STEP_RESET, NULL)->error = code;
++}
++
++void
++expect_claim (void)
++{
++  add_step (STEP_CLAIM, NULL);
++}
++
++void
++expect_claim_error (gint code)
++{
++  add_step (STEP_CLAIM, NULL)->error = code;
++}
++
++void
++expect_release (void)
++{
++  add_step (STEP_RELEASE, NULL);
++}
++
++void
++expect_release_error (gint code)
++{
++  add_step (STEP_RELEASE, NULL)->error = code;
++}
++
++void
++expect_drain_empty (void)
++{
++  add_step (STEP_DRAIN, NULL)->error = G_USB_DEVICE_ERROR_TIMED_OUT;
++}
++
++void
++expect_drain_stale (const char *hex)
++{
++  add_step (STEP_DRAIN, hex);
++}
++
++void
++after_last_step (StepHook hook, gpointer data)
++{
++  Step *step;
++
++  g_assert_nonnull (script);
++  g_assert_cmpuint (script->len, >, 0);
++  step = &g_array_index (script, Step, script->len - 1);
++  step->hook = hook;
++  step->hook_data = data;
++}
++
++void
++script_init_start (void)
++{
++  expect_reset ();
++  expect_claim ();
++}
++
++void
++script_handshake (guint count)
++{
++  g_autofree gchar *count_reply = g_strdup_printf ("40 %02x", count);
++
++  expect_out ("40 ff 00");
++  expect_reply ("40 03");
++  expect_out ("40 ff 14 03");
++  expect_reply ("40 00");
++  expect_out ("40 19");
++  expect_reply ("30 14");
++  expect_out ("00 0c");
++  expect_reply ("4f 00 4f 00");
++  expect_out ("40 ff 04");
++  expect_reply (count_reply);
++}
++
++void
++script_open (guint count)
++{
++  script_init_start ();
++  script_handshake (count);
++}
++
++void
++script_close (void)
++{
++  expect_out ("40 ff 02");
++  expect_release ();
++}
++
++void
++script_identify (guint count)
++{
++  g_autofree gchar *count_reply = g_strdup_printf ("40 %02x", count);
++
++  expect_out ("40 ff 04");
++  expect_reply (count_reply);
++  expect_out ("40 ff 14 03");
++  expect_reply ("40 00");
++  expect_drain_empty ();
++  expect_out ("40 ff 03");
++}
++
++static void
++script_assert_done (void)
++{
++  guint total = script ? script->len : 0;
++
++  if (next_step != total)
++    g_error ("%u of %u scripted USB steps were not used", total - next_step, total);
++
++  g_clear_pointer (&script, g_array_unref);
++  next_step = 0;
++}
++
++typedef struct
++{
++  StepHook hook;
++  gpointer data;
++} PendingHook;
++
++static gboolean
++run_hook (gpointer user_data)
++{
++  PendingHook *pending = user_data;
++
++  pending->hook (pending->data);
++  return G_SOURCE_REMOVE;
++}
++
++static void
++queue_hook (const Step *step)
++{
++  PendingHook *pending;
++
++  if (!step->hook)
++    return;
++
++  pending = g_new (PendingHook, 1);
++  pending->hook = step->hook;
++  pending->data = step->hook_data;
++  g_idle_add_full (G_PRIORITY_DEFAULT, run_hook, pending, g_free);
++}
++
++static const char *
++step_name (StepKind kind)
++{
++  switch (kind)
++    {
++    case STEP_OUT:
++    case STEP_OUT_IDENTITY:
++      return "OUT transfer";
++
++    case STEP_REPLY:
++    case STEP_SCAN:
++    case STEP_DRAIN:
++      return "IN transfer";
++
++    case STEP_RESET:
++      return "USB reset";
++
++    case STEP_CLAIM:
++      return "interface claim";
++
++    case STEP_RELEASE:
++      return "interface release";
++    }
++  g_assert_not_reached ();
++}
++
++/* Reset, claim and release are scripted steps like transfers. */
++static gboolean
++control_step (GUsbDevice *usb, StepKind kind, gint iface, GError **error)
++{
++  Step *step;
++
++  g_assert_true (g_usb_device_is_emulated (usb));
++  if (!script || next_step >= script->len)
++    g_error ("Unexpected %s", step_name (kind));
++
++  step = &g_array_index (script, Step, next_step++);
++  if (step->kind != kind)
++    g_error ("USB step %u: expected %s, driver did %s",
++             next_step, step_name (step->kind), step_name (kind));
++  g_assert_cmpint (iface, ==, 0);
++
++  /* The firmware must get its recovery time between reset and claim. */
++  if (kind == STEP_RESET)
++    reset_time = g_get_monotonic_time ();
++  else if (kind == STEP_CLAIM)
++    g_assert_cmpint (g_get_monotonic_time () - reset_time, >=,
++                     (ELAN_LEGACY_RESET_DELAY_MS - 1) * G_TIME_SPAN_MILLISECOND);
++
++  queue_hook (step);
++  if (step->error)
++    {
++      g_set_error (error, G_USB_DEVICE_ERROR, step->error, "Scripted USB error");
++      return FALSE;
++    }
++  return TRUE;
++}
++
++gboolean
++g_usb_device_reset (GUsbDevice *usb, GError **error)
++{
++  return control_step (usb, STEP_RESET, 0, error);
++}
++
++gboolean
++g_usb_device_claim_interface (GUsbDevice                   *usb,
++                              gint                          iface,
++                              GUsbDeviceClaimInterfaceFlags flags,
++                              GError                      **error)
++{
++  return control_step (usb, STEP_CLAIM, iface, error);
++}
++
++gboolean
++g_usb_device_release_interface (GUsbDevice                   *usb,
++                                gint                          iface,
++                                GUsbDeviceClaimInterfaceFlags flags,
++                                GError                      **error)
++{
++  return control_step (usb, STEP_RELEASE, iface, error);
++}
++
++static void
++return_step (GTask *task, const Step *step, guint8 *buffer, gsize length)
++{
++  if (step->error)
++    {
++      g_task_return_new_error (task, G_USB_DEVICE_ERROR, step->error, "Scripted USB error");
++      return;
++    }
++
++  if (buffer)
++    {
++      g_assert_cmpuint (step->len, <=, length);
++      memcpy (buffer, step->bytes, step->len);
++    }
++  g_task_return_int (task, step->len);
++}
++
++static gboolean
++return_cancelled (gpointer task)
++{
++  g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Scripted scan cancelled");
++  g_object_unref (task);
++  return G_SOURCE_REMOVE;
++}
++
++static void
++held_cancelled (GCancellable *cancellable, gpointer unused)
++{
++  if (held_task)
++    g_idle_add (return_cancelled, g_steal_pointer (&held_task));
++}
++
++gboolean
++scan_is_held (void)
++{
++  return held_task != NULL;
++}
++
++void
++scan_release (const char *hex)
++{
++  g_autoptr(GTask) task = g_steal_pointer (&held_task);
++  guint8 bytes[ELAN_LEGACY_REPLY_MAX];
++  gsize len;
++
++  g_assert_nonnull (task);
++  len = parse_hex (hex, bytes, sizeof (bytes));
++  g_assert_cmpuint (len, <=, held_length);
++  memcpy (held_buffer, bytes, len);
++  g_task_return_int (task, len);
++}
++
++void
++g_usb_device_bulk_transfer_async (GUsbDevice         *usb,
++                                  guint8              endpoint,
++                                  guint8             *buffer,
++                                  gsize               length,
++                                  guint               timeout,
++                                  GCancellable       *cancellable,
++                                  GAsyncReadyCallback callback,
++                                  gpointer            user_data)
++{
++  g_autoptr(GTask) task = g_task_new (usb, cancellable, callback, user_data);
++  g_autofree gchar *actual = NULL;
++  Step *step;
++
++  g_assert_true (g_usb_device_is_emulated (usb));
++
++  actual = format_hex (buffer, endpoint & 0x80 ? 0 : length);
++  if (!script || next_step >= script->len)
++    g_error ("Unexpected USB transfer to endpoint %02x [%s]", endpoint, actual);
++
++  step = &g_array_index (script, Step, next_step++);
++
++  switch (step->kind)
++    {
++    case STEP_RESET:
++    case STEP_CLAIM:
++    case STEP_RELEASE:
++      g_error ("USB step %u: expected %s, driver sent a transfer to endpoint %02x [%s]",
++               next_step, step_name (step->kind), endpoint, actual);
++
++    case STEP_OUT:
++      {
++        g_autofree gchar *expected = format_hex (step->bytes, step->len);
++
++        g_assert_cmpuint (endpoint, ==, ELAN_LEGACY_EP_CMD_OUT);
++        if (g_strcmp0 (expected, actual) != 0)
++          g_error ("USB step %u: expected OUT [%s], driver sent [%s]",
++                   next_step, expected, actual);
++        g_assert_cmpuint (timeout, ==, ELAN_LEGACY_CMD_TIMEOUT_MS);
++        g_assert_null (cancellable);
++        return_step (task, step, NULL, length);
++        break;
++      }
++
++    case STEP_OUT_IDENTITY:
++      g_assert_cmpuint (endpoint, ==, ELAN_LEGACY_EP_CMD_OUT);
++      g_assert_cmpuint (timeout, ==, ELAN_LEGACY_CMD_TIMEOUT_MS);
++      g_assert_null (cancellable);
++      check_identity (step, buffer, length);
++      g_task_return_int (task, length);
++      break;
++
++    case STEP_REPLY:
++      g_assert_cmpuint (endpoint, ==, ELAN_LEGACY_EP_CMD_IN);
++      g_assert_cmpuint (timeout, ==, ELAN_LEGACY_CMD_TIMEOUT_MS);
++      g_assert_null (cancellable);
++      return_step (task, step, buffer, length);
++      break;
++
++    case STEP_SCAN:
++      g_assert_cmpuint (endpoint, ==, ELAN_LEGACY_EP_SCAN_IN);
++      g_assert_cmpuint (timeout, ==, 0);
++      g_assert_nonnull (cancellable);
++      if (step->hold)
++        {
++          g_assert_null (held_task);
++          held_task = g_object_ref (task);
++          held_buffer = buffer;
++          held_length = length;
++          g_cancellable_connect (cancellable, G_CALLBACK (held_cancelled), NULL, NULL);
++        }
++      else
++        {
++          return_step (task, step, buffer, length);
++        }
++      break;
++
++    case STEP_DRAIN:
++      g_assert_cmpuint (endpoint, ==, ELAN_LEGACY_EP_SCAN_IN);
++      g_assert_cmpuint (timeout, ==, ELAN_LEGACY_DRAIN_TIMEOUT_MS);
++      g_assert_null (cancellable);
++      return_step (task, step, buffer, length);
++      break;
++    }
++
++  queue_hook (step);
++}
++
++static gboolean
++wait_limit (gpointer unused)
++{
++  g_error ("Timed out waiting for the driver");
++}
++
++GAsyncResult *
++wait_result (GAsyncResult **slot)
++{
++  guint limit = g_timeout_add_seconds (WAIT_LIMIT_S, wait_limit, NULL);
++
++  while (!*slot)
++    g_main_context_iteration (NULL, TRUE);
++
++  g_source_remove (limit);
++  return *slot;
++}
++
++void
++store_result (GObject *object, GAsyncResult *result, gpointer slot)
++{
++  *(GAsyncResult **) slot = g_object_ref (result);
++}
++
++void
++run_pending (void)
++{
++  while (g_main_context_iteration (NULL, FALSE))
++    ;
++}
++
++FpPrint *
++make_print (FpDevice *device, const char *uid)
++{
++  return make_print_full (device, 0, uid);
++}
++
++FpPrint *
++make_print_full (FpDevice *device, guint8 reserved, const char *uid)
++{
++  FpPrint *print = g_object_ref_sink (fp_print_new (device));
++  GVariant *uid_variant = g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, uid, strlen (uid), 1);
++
++  fpi_print_set_type (print, FPI_PRINT_RAW);
++  fpi_print_set_device_stored (print, TRUE);
++  g_object_set (print,
++                "fpi-data", g_variant_new ("(yy@ay)", reserved, 0, uid_variant),
++                "description", uid,
++                NULL);
++  if (g_str_has_prefix (uid, "FP1-"))
++    g_assert_true (fpi_print_fill_from_user_id (print, uid));
++  return print;
++}
++
++static void
++initialized (GObject *object, GAsyncResult *result, gpointer slot)
++{
++  store_result (object, result, slot);
++}
++
++void
++fixture_setup (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++  g_autoptr(JsonParser) parser = json_parser_new ();
++  g_autoptr(GPtrArray) devices = NULL;
++  g_autoptr(GAsyncResult) result = NULL;
++
++  g_setenv ("FP_DEVICE_EMULATION", "1", TRUE);
++
++  fixture->usb_context = g_object_new (G_USB_TYPE_CONTEXT, NULL);
++  g_assert_true (json_parser_load_from_data (parser,
++                                             "{\"UsbDevices\":[{\"PlatformId\":\"elanmoc-legacy-test\","
++                                             "\"IdVendor\":1267,\"IdProduct\":3166}]}",
++                                             -1, &error));
++  g_assert_true (g_usb_context_load (fixture->usb_context,
++                                     json_node_get_object (json_parser_get_root (parser)),
++                                     &error));
++  g_assert_no_error (error);
++
++  devices = g_usb_context_get_devices (fixture->usb_context);
++  g_assert_cmpuint (devices->len, ==, 1);
++
++  fixture->device = g_object_new (fpi_device_elanmoc_legacy_get_type (),
++                                  "fpi-usb-device", g_ptr_array_index (devices, 0),
++                                  NULL);
++  g_async_initable_init_async (G_ASYNC_INITABLE (fixture->device), G_PRIORITY_DEFAULT,
++                               NULL, initialized, &result);
++  g_assert_true (g_async_initable_init_finish (G_ASYNC_INITABLE (fixture->device),
++                                               wait_result (&result), &error));
++  g_assert_no_error (error);
++}
++
++void
++fixture_setup_open (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  fixture_setup (fixture, data);
++  script_open (1);
++  g_assert_true (fp_device_open_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++}
++
++void
++fixture_teardown (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  run_pending ();
++  if (fp_device_is_open (fixture->device))
++    {
++      script_close ();
++      g_assert_true (fp_device_close_sync (fixture->device, NULL, &error));
++      g_assert_no_error (error);
++    }
++  script_assert_done ();
++  g_assert_null (held_task);
++  g_clear_pointer (&identity, g_free);
++
++  g_clear_object (&fixture->device);
++  g_object_run_dispose (G_OBJECT (fixture->usb_context));
++  g_clear_object (&fixture->usb_context);
++}
+diff --git a/tests/elanmoc_legacy/harness.h b/tests/elanmoc_legacy/harness.h
+new file mode 100644
+index 0000000..709eb57
+--- /dev/null
++++ b/tests/elanmoc_legacy/harness.h
+@@ -0,0 +1,90 @@
++/*
++ * Scripted USB harness for the ELAN 04f3:0c5e driver tests
++ * Copyright (C) 2026 Khatai Huseynzada
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#pragma once
++
++#include "drivers_api.h"
++
++/*
++ * Each test lists the exact USB traffic it expects. A transfer that does not
++ * match the next step, or a step left unused at the end, fails the test.
++ */
++
++#define TEST_UID "FP1-20261128-2-1A2B3C4D-tester"
++#define OTHER_UID "FP1-20261128-2-99999999-tester"
++
++typedef void (*StepHook) (gpointer data);
++
++void expect_out (const char *hex);
++void expect_out_identity (guint8 op);
++const char *captured_identity (void);
++gchar      *identity_hex (guint8      op,
++                          const char *uid);
++void expect_out_error (const char *hex,
++                       gint        code);
++void expect_reply (const char *hex);
++void expect_reply_error (gint code);
++void expect_reply_info (const char *uid,
++                        gsize       len);
++void expect_scan (const char *hex);
++void expect_scan_hold (void);
++void expect_scan_error (gint code);
++void expect_reset (void);
++void expect_reset_error (gint code);
++void expect_claim (void);
++void expect_claim_error (gint code);
++void expect_release (void);
++void expect_release_error (gint code);
++void expect_drain_empty (void);
++void expect_drain_stale (const char *hex);
++void after_last_step (StepHook hook,
++                      gpointer data);
++
++void script_init_start (void);
++void script_handshake (guint count);
++void script_open (guint count);
++void script_close (void);
++void script_identify (guint count);
++
++gboolean scan_is_held (void);
++void     scan_release (const char *hex);
++
++typedef struct
++{
++  GUsbContext *usb_context;
++  FpDevice    *device;
++} Fixture;
++
++void fixture_setup (Fixture      *fixture,
++                    gconstpointer data);
++void fixture_setup_open (Fixture      *fixture,
++                         gconstpointer data);
++void fixture_teardown (Fixture      *fixture,
++                       gconstpointer data);
++
++FpPrint      *make_print (FpDevice   *device,
++                          const char *uid);
++FpPrint      *make_print_full (FpDevice   *device,
++                               guint8      reserved,
++                               const char *uid);
++GAsyncResult *wait_result (GAsyncResult **slot);
++void          store_result (GObject      *object,
++                            GAsyncResult *result,
++                            gpointer      slot);
++void          run_pending (void);
+diff --git a/tests/elanmoc_legacy/meson.build b/tests/elanmoc_legacy/meson.build
+new file mode 100644
+index 0000000..243a9fd
+--- /dev/null
++++ b/tests/elanmoc_legacy/meson.build
+@@ -0,0 +1,51 @@
++elanmoc_legacy_dir = meson.project_source_root() / 'libfprint' / 'drivers' / 'elanmoc_legacy'
++
++elanmoc_legacy_proto_test = executable('test-elanmoc-legacy-proto',
++    sources: ['test-proto.c', elanmoc_legacy_dir / 'elanmoc_legacy_proto.c'],
++    dependencies: libfprint_private_dep,
++    c_args: common_cflags,
++    install: false,
++)
++
++test('elanmoc-legacy-proto',
++    elanmoc_legacy_proto_test,
++    suite: ['unit-tests', 'elanmoc_legacy'],
++    env: envs,
++)
++
++elanmoc_legacy_test_deps = [libfprint_private_dep, dependency('json-glib-1.0')]
++elanmoc_legacy_test_sources = [
++    'harness.c',
++    elanmoc_legacy_dir / 'elanmoc_legacy.c',
++    elanmoc_legacy_dir / 'elanmoc_legacy_proto.c',
++]
++
++foreach name : ['open', 'verify', 'enroll-delete', 'suspend']
++    exe = executable('test-elanmoc-legacy-' + name,
++        sources: ['test-' + name + '.c'] + elanmoc_legacy_test_sources,
++        dependencies: elanmoc_legacy_test_deps,
++        c_args: common_cflags,
++        install: false,
++    )
++    test('elanmoc-legacy-' + name,
++        exe,
++        suite: ['unit-tests', 'elanmoc_legacy'],
++        env: envs,
++        timeout: 300,
++    )
++endforeach
++
++elanmoc_legacy_migrate_test = executable('test-elanmoc-legacy-migrate',
++    sources: 'test-migrate.c',
++    dependencies: libfprint_private_dep,
++    c_args: common_cflags,
++    install: false,
++)
++migrate_envs = envs
++migrate_envs.set('ELANMOC_LEGACY_MIGRATE', elanmoc_legacy_migrate.full_path())
++test('elanmoc-legacy-migrate',
++    elanmoc_legacy_migrate_test,
++    depends: elanmoc_legacy_migrate,
++    suite: ['unit-tests', 'elanmoc_legacy'],
++    env: migrate_envs,
++)
+diff --git a/tests/elanmoc_legacy/test-enroll-delete.c b/tests/elanmoc_legacy/test-enroll-delete.c
+new file mode 100644
+index 0000000..a3b21d9
+--- /dev/null
++++ b/tests/elanmoc_legacy/test-enroll-delete.c
+@@ -0,0 +1,365 @@
++/*
++ * ELAN 04f3:0c5e driver tests: enrollment and deletion
++ * Copyright (C) 2026 Khatai Huseynzada
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "harness.h"
++#include "drivers/elanmoc_legacy/elanmoc_legacy.h"
++#include "drivers/elanmoc_legacy/elanmoc_legacy_proto.h"
++
++typedef struct
++{
++  gint accepted;
++  gint retries;
++} Progress;
++
++static void
++on_progress (FpDevice *device,
++             gint      completed_stages,
++             FpPrint  *print,
++             gpointer  user_data,
++             GError   *error)
++{
++  Progress *progress = user_data;
++
++  if (error)
++    {
++      g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_CENTER_FINGER);
++      progress->retries++;
++    }
++  else
++    {
++      g_assert_cmpint (completed_stages, ==, progress->accepted + 1);
++      progress->accepted = completed_stages;
++    }
++}
++
++static FpPrint *
++new_template (FpDevice *device, const char *username)
++{
++  FpPrint *template = g_object_ref_sink (fp_print_new (device));
++
++  fp_print_set_username (template, username);
++  fp_print_set_finger (template, FP_FINGER_RIGHT_INDEX);
++  return template;
++}
++
++static void
++expect_stage (guint count, guint stage, const char *reply)
++{
++  g_autofree gchar *frame = g_strdup_printf ("40 ff 01 %02x 09 %02x 00", count, stage);
++
++  expect_out (frame);
++  expect_scan (reply);
++}
++
++static void
++test_enroll (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(FpPrint) template = new_template (fixture->device, "tester");
++  g_autoptr(FpPrint) print = NULL;
++  g_autoptr(GError) error = NULL;
++  Progress progress = { 0 };
++
++  expect_out ("40 ff 04");
++  expect_reply ("40 02");
++  expect_drain_empty ();
++  for (guint stage = 0; stage < ELAN_LEGACY_ENROLL_STAGES; stage++)
++    {
++      if (stage == 3)
++        expect_stage (2, stage, "40 41");
++      expect_stage (2, stage, "40 00");
++    }
++  expect_out_identity (0x11);
++  expect_reply ("40 00");
++
++  print = fp_device_enroll_sync (fixture->device, template, NULL, on_progress, &progress, &error);
++  g_assert_no_error (error);
++  g_assert_nonnull (print);
++
++  g_assert_cmpint (progress.accepted, ==, ELAN_LEGACY_ENROLL_STAGES);
++  g_assert_cmpint (progress.retries, ==, 1);
++  g_assert_true (fp_print_get_device_stored (print));
++  g_assert_cmpstr (fp_print_get_description (print), ==, captured_identity ());
++  g_assert_cmpstr (fp_print_get_username (print), ==, "tester");
++  g_assert_cmpint (fp_print_get_finger (print), ==, FP_FINGER_RIGHT_INDEX);
++}
++
++static void
++test_enroll_full (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(FpPrint) template = new_template (fixture->device, "tester");
++  g_autoptr(FpPrint) print = NULL;
++  g_autoptr(GError) error = NULL;
++
++  expect_out ("40 ff 04");
++  expect_reply ("40 0a");
++
++  print = fp_device_enroll_sync (fixture->device, template, NULL, NULL, NULL, &error);
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_FULL);
++  g_assert_null (print);
++}
++
++static void
++test_enroll_commit_refused (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(FpPrint) template = new_template (fixture->device, "tester");
++  g_autoptr(FpPrint) print = NULL;
++  g_autoptr(GError) error = NULL;
++
++  expect_out ("40 ff 04");
++  expect_reply ("40 00");
++  expect_drain_empty ();
++  for (guint stage = 0; stage < ELAN_LEGACY_ENROLL_STAGES; stage++)
++    expect_stage (0, stage, "40 00");
++  expect_out_identity (0x11);
++  expect_reply ("40 01");
++
++  print = fp_device_enroll_sync (fixture->device, template, NULL, NULL, NULL, &error);
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++  g_assert_null (print);
++}
++
++static void
++cancel_now (gpointer cancellable)
++{
++  g_assert_true (scan_is_held ());
++  g_cancellable_cancel (cancellable);
++}
++
++static void
++test_enroll_cancel (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(FpPrint) template = new_template (fixture->device, "tester");
++  g_autoptr(GCancellable) cancellable = g_cancellable_new ();
++  g_autoptr(FpPrint) print = NULL;
++  g_autoptr(GError) error = NULL;
++
++  expect_out ("40 ff 04");
++  expect_reply ("40 00");
++  expect_drain_empty ();
++  expect_stage (0, 0, "40 00");
++  expect_out ("40 ff 01 00 09 01 00");
++  expect_scan_hold ();
++  after_last_step (cancel_now, cancellable);
++  expect_out ("40 ff 02");
++
++  print = fp_device_enroll_sync (fixture->device, template, cancellable, NULL, NULL, &error);
++  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
++  g_assert_null (print);
++}
++
++static void
++test_enroll_identity_too_long (Fixture *fixture, gconstpointer data)
++{
++  g_autofree gchar *username = g_strnfill (40, 'x');
++
++  g_autoptr(FpPrint) template = new_template (fixture->device, username);
++  g_autoptr(FpPrint) print = NULL;
++  g_autoptr(GError) error = NULL;
++
++  print = fp_device_enroll_sync (fixture->device, template, NULL, NULL, NULL, &error);
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID);
++  g_assert_null (print);
++}
++
++static gboolean
++delete (Fixture *fixture, const char *uid, GError **error)
++{
++  g_autoptr(FpPrint) print = make_print (fixture->device, uid);
++
++  return fp_device_delete_print_sync (fixture->device, print, NULL, error);
++}
++
++static void
++expect_delete (const char *ack)
++{
++  g_autofree gchar *frame = identity_hex (0x13, TEST_UID);
++
++  expect_out ("40 ff 04");
++  expect_reply ("40 02");
++  expect_out (frame);
++  expect_reply (ack);
++}
++
++static void
++test_delete (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  expect_delete ("40 00");
++  expect_out ("40 ff 04");
++  expect_reply ("40 01");
++
++  g_assert_true (delete (fixture, TEST_UID, &error));
++  g_assert_no_error (error);
++}
++
++static void
++test_delete_not_found (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  expect_delete ("40 fe");
++
++  g_assert_false (delete (fixture, TEST_UID, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_NOT_FOUND);
++}
++
++static void
++test_delete_count_unchanged (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  expect_delete ("40 00");
++  expect_out ("40 ff 04");
++  expect_reply ("40 02");
++
++  g_assert_false (delete (fixture, TEST_UID, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++}
++
++static void
++test_delete_sensor_empty (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  expect_out ("40 ff 04");
++  expect_reply ("40 00");
++
++  g_assert_false (delete (fixture, TEST_UID, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_NOT_FOUND);
++}
++
++static void
++test_delete_foreign_print (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  g_assert_false (delete (fixture, "WIN-S-1-5-21-0000000000-000", &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID);
++}
++
++static void
++test_delete_unknown_print_format (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(FpPrint) print = make_print_full (fixture->device, 1, TEST_UID);
++  g_autoptr(GError) error = NULL;
++
++  g_assert_false (fp_device_delete_print_sync (fixture->device, print, NULL, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID);
++}
++
++static void
++test_clear (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  /* Clearing resets the firmware's scan state, so the sensor is initialized again. */
++  expect_out ("40 ff 98");
++  expect_reply ("40 00");
++  expect_release ();
++  script_open (0);
++
++  g_assert_true (fp_device_clear_storage_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++}
++
++static void
++test_clear_refused (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  expect_out ("40 ff 98");
++  expect_reply ("40 01");
++
++  g_assert_false (fp_device_clear_storage_sync (fixture->device, NULL, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++}
++
++static void
++test_clear_prints_remain (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  expect_out ("40 ff 98");
++  expect_reply ("40 00");
++  expect_release ();
++  script_open (2);
++
++  g_assert_false (fp_device_clear_storage_sync (fixture->device, NULL, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++}
++
++static void
++test_clear_reinit_fails (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  expect_out ("40 ff 98");
++  expect_reply ("40 00");
++  expect_release ();
++  expect_reset_error (G_USB_DEVICE_ERROR_NO_DEVICE);
++
++  g_assert_false (fp_device_clear_storage_sync (fixture->device, NULL, &error));
++  g_assert_error (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE);
++
++  /* The interface is no longer claimed, so close must not release it. */
++  g_clear_error (&error);
++  expect_out ("40 ff 02");
++  g_assert_true (fp_device_close_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++}
++
++static void
++test_clear_transport_error (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  expect_out_error ("40 ff 98", G_USB_DEVICE_ERROR_IO);
++
++  g_assert_false (fp_device_clear_storage_sync (fixture->device, NULL, &error));
++  g_assert_error (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_IO);
++}
++
++int
++main (int argc, char **argv)
++{
++  g_test_init (&argc, &argv, NULL);
++
++#define ADD(path, test) \
++  g_test_add ("/elanmoc_legacy/" path, Fixture, NULL, fixture_setup_open, test, fixture_teardown)
++
++  ADD ("enroll/ok", test_enroll);
++  ADD ("enroll/full", test_enroll_full);
++  ADD ("enroll/commit-refused", test_enroll_commit_refused);
++  ADD ("enroll/cancel", test_enroll_cancel);
++  ADD ("enroll/identity-too-long", test_enroll_identity_too_long);
++  ADD ("delete/ok", test_delete);
++  ADD ("delete/not-found", test_delete_not_found);
++  ADD ("delete/count-unchanged", test_delete_count_unchanged);
++  ADD ("delete/sensor-empty", test_delete_sensor_empty);
++  ADD ("delete/foreign-print", test_delete_foreign_print);
++  ADD ("delete/unknown-print-format", test_delete_unknown_print_format);
++  ADD ("clear/ok", test_clear);
++  ADD ("clear/refused", test_clear_refused);
++  ADD ("clear/prints-remain", test_clear_prints_remain);
++  ADD ("clear/transport-error", test_clear_transport_error);
++  ADD ("clear/reinit-fails", test_clear_reinit_fails);
++
++  return g_test_run ();
++}
+diff --git a/tests/elanmoc_legacy/test-migrate.c b/tests/elanmoc_legacy/test-migrate.c
+new file mode 100644
+index 0000000..ccebfb5
+--- /dev/null
++++ b/tests/elanmoc_legacy/test-migrate.c
+@@ -0,0 +1,226 @@
++/*
++ * Tests for elanmoc-legacy-migrate
++ * Copyright (C) 2026 Khatai Huseynzada
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include <glib/gstdio.h>
++#include <string.h>
++#include <sys/wait.h>
++
++#include "fpi-print.h"
++
++#define UID "FP1-20261128-2-1A2B3C4D-tester"
++
++typedef struct
++{
++  gchar *storage;
++  gchar *source;
++  gchar *target;
++} Fixture;
++
++static void
++write_print (const gchar *path, const gchar *driver, const gchar *description)
++{
++  g_autoptr(GDate) date = g_date_new_dmy (28, G_DATE_NOVEMBER, 2026);
++  g_autoptr(GVariant) data = NULL;
++  g_autoptr(FpPrint) print = NULL;
++  g_autofree guchar *serialized = NULL;
++  g_autofree gchar *dir = g_path_get_dirname (path);
++  g_autoptr(GError) error = NULL;
++  gsize length;
++
++  data = g_variant_ref_sink (g_variant_new ("(yy@ay)", 0, 0,
++                                            g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
++                                                                       description,
++                                                                       strlen (description), 1)));
++  print = g_object_new (FP_TYPE_PRINT,
++                        "driver", driver,
++                        "device-id", "0",
++                        "device-stored", TRUE,
++                        "fpi-type", FPI_PRINT_RAW,
++                        "fpi-data", data,
++                        "username", "tester",
++                        "finger", FP_FINGER_RIGHT_INDEX,
++                        "description", description,
++                        "enroll-date", date,
++                        NULL);
++
++  g_assert_true (fp_print_serialize (print, &serialized, &length, &error));
++  g_assert_no_error (error);
++  g_assert_cmpint (g_mkdir_with_parents (dir, 0700), ==, 0);
++  g_assert_true (g_file_set_contents (path, (const gchar *) serialized, length, &error));
++}
++
++static gint
++run_tool (const gchar *option, const gchar *storage, gchar **output)
++{
++  const gchar *tool = g_getenv ("ELANMOC_LEGACY_MIGRATE");
++  const gchar *argv[] = { tool, option ? option : storage, option ? storage : NULL, NULL };
++
++  g_autoptr(GError) error = NULL;
++  gint status;
++
++  g_assert_nonnull (tool);
++  g_assert_true (g_spawn_sync (NULL, (gchar **) argv, NULL, G_SPAWN_DEFAULT, NULL, NULL,
++                               output, NULL, &status, &error));
++  g_assert_no_error (error);
++  return WIFEXITED (status) ? WEXITSTATUS (status) : -1;
++}
++
++static void
++fixture_setup (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  fixture->storage = g_dir_make_tmp ("elanmoc-legacy-migrate-XXXXXX", &error);
++  g_assert_no_error (error);
++  fixture->source = g_build_filename (fixture->storage, "tester", "elanmoc", "0", "7", NULL);
++  fixture->target = g_build_filename (fixture->storage, "tester", "elanmoc_legacy", "0", "7", NULL);
++}
++
++static void
++remove_tree (const gchar *path)
++{
++  g_autoptr(GDir) dir = g_dir_open (path, 0, NULL);
++  const gchar *name;
++
++  while (dir && (name = g_dir_read_name (dir)))
++    {
++      g_autofree gchar *child = g_build_filename (path, name, NULL);
++
++      if (g_file_test (child, G_FILE_TEST_IS_DIR))
++        remove_tree (child);
++      else
++        g_assert_cmpint (g_unlink (child), ==, 0);
++    }
++  g_assert_cmpint (g_rmdir (path), ==, 0);
++}
++
++static void
++fixture_teardown (Fixture *fixture, gconstpointer data)
++{
++  remove_tree (fixture->storage);
++  g_free (fixture->storage);
++  g_free (fixture->source);
++  g_free (fixture->target);
++}
++
++static void
++test_migrate (Fixture *fixture, gconstpointer data)
++{
++  g_autofree guchar *contents = NULL;
++  g_autofree gchar *output = NULL;
++
++  g_autoptr(FpPrint) print = NULL;
++  g_autoptr(GVariant) migrated_data = NULL;
++  g_autoptr(GVariant) expected_data = NULL;
++  g_autoptr(GDate) expected_date = g_date_new_dmy (28, G_DATE_NOVEMBER, 2026);
++  g_autoptr(GError) error = NULL;
++  gsize length;
++
++  write_print (fixture->source, "elanmoc", UID);
++  g_assert_cmpint (run_tool (NULL, fixture->storage, &output), ==, 0);
++  g_assert_nonnull (strstr (output, "1 print(s) migrated, 0 skipped"));
++
++  g_assert_true (g_file_get_contents (fixture->target, (gchar **) &contents, &length, &error));
++  print = fp_print_deserialize (contents, length, &error);
++  g_assert_no_error (error);
++
++  g_assert_cmpstr (fp_print_get_driver (print), ==, "elanmoc_legacy");
++  g_assert_cmpstr (fp_print_get_device_id (print), ==, "0");
++  g_assert_true (fp_print_get_device_stored (print));
++  g_assert_cmpstr (fp_print_get_description (print), ==, UID);
++  g_assert_cmpstr (fp_print_get_username (print), ==, "tester");
++  g_assert_cmpint (fp_print_get_finger (print), ==, FP_FINGER_RIGHT_INDEX);
++  g_assert_cmpint (g_date_compare (fp_print_get_enroll_date (print), expected_date), ==, 0);
++
++  g_object_get (print, "fpi-data", &migrated_data, NULL);
++  expected_data = g_variant_ref_sink (g_variant_new ("(yy@ay)", 0, 0,
++                                                     g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, UID,
++                                                                                strlen (UID), 1)));
++  g_assert_true (g_variant_equal (migrated_data, expected_data));
++
++  g_assert_true (g_file_test (fixture->source, G_FILE_TEST_EXISTS));
++}
++
++static void
++test_rerun (Fixture *fixture, gconstpointer data)
++{
++  g_autofree gchar *first = NULL;
++  g_autofree gchar *second = NULL;
++
++  write_print (fixture->source, "elanmoc", UID);
++  g_assert_cmpint (run_tool (NULL, fixture->storage, &first), ==, 0);
++  g_assert_cmpint (run_tool (NULL, fixture->storage, &second), ==, 0);
++  g_assert_nonnull (strstr (second, "already migrated"));
++  g_assert_nonnull (strstr (second, "0 print(s) migrated, 0 skipped"));
++}
++
++static void
++test_foreign_print (Fixture *fixture, gconstpointer data)
++{
++  g_autofree gchar *output = NULL;
++
++  write_print (fixture->source, "elanmoc", "WIN-S-1-5-21-0000000000-000");
++  g_assert_cmpint (run_tool (NULL, fixture->storage, &output), ==, 1);
++  g_assert_false (g_file_test (fixture->target, G_FILE_TEST_EXISTS));
++}
++
++static void
++test_dry_run (Fixture *fixture, gconstpointer data)
++{
++  g_autofree gchar *output = NULL;
++
++  write_print (fixture->source, "elanmoc", UID);
++  g_assert_cmpint (run_tool ("--dry-run", fixture->storage, &output), ==, 0);
++  g_assert_nonnull (strstr (output, "would migrate"));
++  g_assert_false (g_file_test (fixture->target, G_FILE_TEST_EXISTS));
++}
++
++static void
++test_conflicting_target (Fixture *fixture, gconstpointer data)
++{
++  g_autofree gchar *output = NULL;
++  g_autofree gchar *before = NULL;
++  g_autofree gchar *after = NULL;
++  gsize before_len, after_len;
++
++  write_print (fixture->source, "elanmoc", UID);
++  write_print (fixture->target, "elanmoc_legacy", "FP1-20261128-2-99999999-tester");
++  g_assert_true (g_file_get_contents (fixture->target, &before, &before_len, NULL));
++
++  g_assert_cmpint (run_tool (NULL, fixture->storage, &output), ==, 1);
++  g_assert_true (g_file_get_contents (fixture->target, &after, &after_len, NULL));
++  g_assert_cmpmem (before, before_len, after, after_len);
++}
++
++int
++main (int argc, char **argv)
++{
++  g_test_init (&argc, &argv, NULL);
++
++#define ADD(path, test) \
++  g_test_add ("/elanmoc_legacy/migrate/" path, Fixture, NULL, fixture_setup, test, fixture_teardown)
++
++  ADD ("ok", test_migrate);
++  ADD ("rerun", test_rerun);
++  ADD ("foreign-print", test_foreign_print);
++  ADD ("dry-run", test_dry_run);
++  ADD ("conflicting-target", test_conflicting_target);
++
++  return g_test_run ();
++}
+diff --git a/tests/elanmoc_legacy/test-open.c b/tests/elanmoc_legacy/test-open.c
+new file mode 100644
+index 0000000..3299467
+--- /dev/null
++++ b/tests/elanmoc_legacy/test-open.c
+@@ -0,0 +1,269 @@
++/*
++ * ELAN 04f3:0c5e driver tests: open, close and capabilities
++ * Copyright (C) 2026 Khatai Huseynzada
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "harness.h"
++#include "drivers/elanmoc_legacy/elanmoc_legacy.h"
++
++/* A failure after the interface was claimed must release it again. */
++static void
++assert_open_fails (Fixture *fixture, GQuark domain, gint code)
++{
++  g_autoptr(GError) error = NULL;
++
++  expect_release ();
++  g_assert_false (fp_device_open_sync (fixture->device, NULL, &error));
++  g_assert_error (error, domain, code);
++  g_assert_false (fp_device_is_open (fixture->device));
++}
++
++static void
++test_open (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  script_open (3);
++  g_assert_true (fp_device_open_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++
++  g_assert_cmpstr (fp_device_get_driver (fixture->device), ==, "elanmoc_legacy");
++  g_assert_cmpint (fp_device_get_nr_enroll_stages (fixture->device), ==, 9);
++  g_assert_true (fp_device_has_feature (fixture->device, FP_DEVICE_FEATURE_VERIFY));
++  g_assert_true (fp_device_has_feature (fixture->device, FP_DEVICE_FEATURE_IDENTIFY));
++  g_assert_true (fp_device_has_feature (fixture->device, FP_DEVICE_FEATURE_STORAGE));
++  g_assert_true (fp_device_has_feature (fixture->device, FP_DEVICE_FEATURE_STORAGE_DELETE));
++  g_assert_true (fp_device_has_feature (fixture->device, FP_DEVICE_FEATURE_STORAGE_CLEAR));
++  g_assert_false (fp_device_has_feature (fixture->device, FP_DEVICE_FEATURE_STORAGE_LIST));
++  g_assert_false (fp_device_has_feature (fixture->device, FP_DEVICE_FEATURE_CAPTURE));
++}
++
++static void
++test_open_ready_retry (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  script_init_start ();
++  expect_out ("40 ff 00");
++  expect_reply ("40 00");
++  expect_out ("40 ff 00");
++  expect_reply ("40 01");
++  script_handshake (0);
++
++  g_assert_true (fp_device_open_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++}
++
++static void
++test_open_never_ready (Fixture *fixture, gconstpointer data)
++{
++  script_init_start ();
++  for (guint i = 0; i < ELAN_LEGACY_READY_RETRIES; i++)
++    {
++      expect_out ("40 ff 00");
++      expect_reply ("40 00");
++    }
++
++  assert_open_fails (fixture, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL);
++}
++
++static void
++test_open_firmware (Fixture *fixture, gconstpointer data)
++{
++  script_init_start ();
++  expect_out ("40 ff 00");
++  expect_reply ("40 03");
++  expect_out ("40 ff 14 03");
++  expect_reply ("40 00");
++  expect_out ("40 19");
++  expect_reply ("30 15");
++
++  assert_open_fails (fixture, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED);
++}
++
++static void
++test_open_dimensions (Fixture *fixture, gconstpointer data)
++{
++  script_init_start ();
++  expect_out ("40 ff 00");
++  expect_reply ("40 03");
++  expect_out ("40 ff 14 03");
++  expect_reply ("40 00");
++  expect_out ("40 19");
++  expect_reply ("30 14");
++  expect_out ("00 0c");
++  expect_reply ("50 00 50 00");
++
++  assert_open_fails (fixture, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED);
++}
++
++static void
++test_open_mode_refused (Fixture *fixture, gconstpointer data)
++{
++  script_init_start ();
++  expect_out ("40 ff 00");
++  expect_reply ("40 03");
++  expect_out ("40 ff 14 03");
++  expect_reply ("40 01");
++
++  assert_open_fails (fixture, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++}
++
++static void
++test_open_count_invalid (Fixture *fixture, gconstpointer data)
++{
++  script_init_start ();
++  expect_out ("40 ff 00");
++  expect_reply ("40 03");
++  expect_out ("40 ff 14 03");
++  expect_reply ("40 00");
++  expect_out ("40 19");
++  expect_reply ("30 14");
++  expect_out ("00 0c");
++  expect_reply ("4f 00 4f 00");
++  expect_out ("40 ff 04");
++  expect_reply ("40 0b");
++
++  assert_open_fails (fixture, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++}
++
++static void
++test_open_short_reply (Fixture *fixture, gconstpointer data)
++{
++  script_init_start ();
++  expect_out ("40 ff 00");
++  expect_reply ("40");
++
++  assert_open_fails (fixture, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++}
++
++static void
++test_open_transport_error (Fixture *fixture, gconstpointer data)
++{
++  script_init_start ();
++  expect_out_error ("40 ff 00", G_USB_DEVICE_ERROR_IO);
++
++  assert_open_fails (fixture, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_IO);
++}
++
++static void
++test_open_empty_packets (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  script_init_start ();
++  expect_out ("40 ff 00");
++  for (guint i = 0; i < ELAN_LEGACY_EMPTY_READS_MAX; i++)
++    expect_reply ("");
++  expect_reply ("40 03");
++  expect_out ("40 ff 14 03");
++  expect_reply ("40 00");
++  expect_out ("40 19");
++  expect_reply ("30 14");
++  expect_out ("00 0c");
++  expect_reply ("4f 00 4f 00");
++  expect_out ("40 ff 04");
++  expect_reply ("40 00");
++
++  g_assert_true (fp_device_open_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++}
++
++static void
++test_open_too_many_empty_packets (Fixture *fixture, gconstpointer data)
++{
++  script_init_start ();
++  expect_out ("40 ff 00");
++  for (guint i = 0; i <= ELAN_LEGACY_EMPTY_READS_MAX; i++)
++    expect_reply ("");
++
++  assert_open_fails (fixture, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++}
++
++static void
++test_close_abort_fails (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  expect_out_error ("40 ff 02", G_USB_DEVICE_ERROR_IO);
++  expect_release ();
++  g_assert_false (fp_device_close_sync (fixture->device, NULL, &error));
++  g_assert_error (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_IO);
++  g_assert_false (fp_device_is_open (fixture->device));
++}
++
++static void
++test_close_release_fails (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  expect_out ("40 ff 02");
++  expect_release_error (G_USB_DEVICE_ERROR_NO_DEVICE);
++  g_assert_false (fp_device_close_sync (fixture->device, NULL, &error));
++  g_assert_error (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE);
++  g_assert_false (fp_device_is_open (fixture->device));
++}
++
++static void
++test_open_reset_fails (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  expect_reset_error (G_USB_DEVICE_ERROR_NO_DEVICE);
++
++  g_assert_false (fp_device_open_sync (fixture->device, NULL, &error));
++  g_assert_error (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE);
++}
++
++static void
++test_open_claim_fails (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  expect_reset ();
++  expect_claim_error (G_USB_DEVICE_ERROR_BUSY);
++
++  g_assert_false (fp_device_open_sync (fixture->device, NULL, &error));
++  g_assert_error (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_BUSY);
++}
++
++int
++main (int argc, char **argv)
++{
++  g_test_init (&argc, &argv, NULL);
++
++#define ADD(path, setup, test) \
++  g_test_add ("/elanmoc_legacy/" path, Fixture, NULL, setup, test, fixture_teardown)
++
++  ADD ("open/ok", fixture_setup, test_open);
++  ADD ("open/ready-retry", fixture_setup, test_open_ready_retry);
++  ADD ("open/never-ready", fixture_setup, test_open_never_ready);
++  ADD ("open/firmware-unsupported", fixture_setup, test_open_firmware);
++  ADD ("open/dimensions-unsupported", fixture_setup, test_open_dimensions);
++  ADD ("open/mode-refused", fixture_setup, test_open_mode_refused);
++  ADD ("open/count-invalid", fixture_setup, test_open_count_invalid);
++  ADD ("open/short-reply", fixture_setup, test_open_short_reply);
++  ADD ("open/transport-error", fixture_setup, test_open_transport_error);
++  ADD ("open/empty-packets", fixture_setup, test_open_empty_packets);
++  ADD ("open/too-many-empty-packets", fixture_setup, test_open_too_many_empty_packets);
++  ADD ("open/reset-fails", fixture_setup, test_open_reset_fails);
++  ADD ("open/claim-fails", fixture_setup, test_open_claim_fails);
++  ADD ("close/abort-fails", fixture_setup_open, test_close_abort_fails);
++  ADD ("close/release-fails", fixture_setup_open, test_close_release_fails);
++
++  return g_test_run ();
++}
+diff --git a/tests/elanmoc_legacy/test-proto.c b/tests/elanmoc_legacy/test-proto.c
+new file mode 100644
+index 0000000..f71f269
+--- /dev/null
++++ b/tests/elanmoc_legacy/test-proto.c
+@@ -0,0 +1,419 @@
++/*
++ * Tests for the ELAN 04f3:0c5e protocol helpers
++ * Copyright (C) 2026 Khatai Huseynzada
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include <string.h>
++
++#include "fp-device.h"
++#include "drivers/elanmoc_legacy/elanmoc_legacy_proto.h"
++
++#define UID "FP1-20261128-2-1A2B3C4D-tester"
++#define UID_LEN (sizeof (UID) - 1)
++
++static void
++assert_frame (const ElanLegacyFrame *frame, const guint8 *expected, gsize len)
++{
++  g_assert_cmpmem (frame->data, frame->len, expected, len);
++}
++
++static gsize
++info_reply (guint8 reply[ELAN_LEGACY_REPLY_MAX], const char *uid, gsize reply_len)
++{
++  gsize uid_len = strlen (uid);
++
++  memset (reply, 0, ELAN_LEGACY_REPLY_MAX);
++  reply[0] = 0x40;
++  reply[6] = uid_len;
++  memcpy (reply + 7, uid, uid_len);
++  return reply_len;
++}
++
++static void
++test_frames (void)
++{
++  ElanLegacyFrame frame;
++  const guint8 count[] = { 0x40, 0xff, 0x04 };
++  const guint8 clear[] = { 0x40, 0xff, 0x98 };
++  const guint8 firmware[] = { 0x40, 0x19 };
++  const guint8 dimensions[] = { 0x00, 0x0c };
++  const guint8 mode[] = { 0x40, 0xff, 0x14, 0x03 };
++  const guint8 info[] = { 0x40, 0xff, 0x12, 0x09 };
++  const guint8 enroll[] = { 0x40, 0xff, 0x01, 0x02, 0x09, 0x08, 0x00 };
++
++  elan_legacy_frame_command (&frame, ELAN_LEGACY_OP_COUNT);
++  assert_frame (&frame, count, sizeof (count));
++  elan_legacy_frame_command (&frame, ELAN_LEGACY_OP_CLEAR);
++  assert_frame (&frame, clear, sizeof (clear));
++  elan_legacy_frame_firmware (&frame);
++  assert_frame (&frame, firmware, sizeof (firmware));
++  elan_legacy_frame_dimensions (&frame);
++  assert_frame (&frame, dimensions, sizeof (dimensions));
++  elan_legacy_frame_mode (&frame);
++  assert_frame (&frame, mode, sizeof (mode));
++  elan_legacy_frame_info (&frame, 9);
++  assert_frame (&frame, info, sizeof (info));
++  elan_legacy_frame_enroll (&frame, 2, 8);
++  assert_frame (&frame, enroll, sizeof (enroll));
++}
++
++static void
++test_frame_identity (void)
++{
++  g_autoptr(GError) error = NULL;
++  ElanLegacyFrame frame;
++  guint8 expected[ELAN_LEGACY_FRAME_MAX] = { 0x40, 0xff, 0x13 };
++
++  expected[7] = UID_LEN;
++  memcpy (expected + 8, UID, UID_LEN);
++
++  g_assert_true (elan_legacy_frame_identity (&frame, ELAN_LEGACY_OP_DELETE,
++                                             (const guint8 *) UID, UID_LEN, &error));
++  g_assert_no_error (error);
++  assert_frame (&frame, expected, sizeof (expected));
++
++  expected[2] = 0x11;
++  g_assert_true (elan_legacy_frame_identity (&frame, ELAN_LEGACY_OP_COMMIT,
++                                             (const guint8 *) UID, UID_LEN, &error));
++  assert_frame (&frame, expected, sizeof (expected));
++
++  g_assert_false (elan_legacy_frame_identity (&frame, ELAN_LEGACY_OP_COMMIT,
++                                              (const guint8 *) "FP1-x", 5, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID);
++}
++
++static void
++test_frame_bounds (void)
++{
++  ElanLegacyFrame frame = { 0 };
++
++  g_test_expect_message (G_LOG_DOMAIN, G_LOG_LEVEL_CRITICAL, "*slot < ELAN_LEGACY_MAX_PRINTS*");
++  elan_legacy_frame_info (&frame, ELAN_LEGACY_MAX_PRINTS);
++  g_test_assert_expected_messages ();
++
++  g_test_expect_message (G_LOG_DOMAIN, G_LOG_LEVEL_CRITICAL, "*stage < ELAN_LEGACY_ENROLL_STAGES*");
++  elan_legacy_frame_enroll (&frame, 0, ELAN_LEGACY_ENROLL_STAGES);
++  g_test_assert_expected_messages ();
++
++  g_assert_cmpuint (frame.len, ==, 0);
++}
++
++static void
++test_uid (void)
++{
++  const char *valid[] = {
++    UID,
++    "FP1-00000000-1-00000000-",
++    "FP1-20240229-A-abcdef01-x",
++    "FP1-20261128-2-1A2B3C4D-123456789012345678901234567890123",
++  };
++  const char *invalid[] = {
++    "FP1-20261128-2-1A2B3C4D",                                    /* too short */
++    "FP1-20261128-2-1A2B3C4D-1234567890123456789012345678901234", /* too long */
++    "FP2-20261128-2-1A2B3C4D-tester",
++    "FP1-20261328-2-1A2B3C4D-tester",                             /* month 13 */
++    "FP1-20230229-2-1A2B3C4D-tester",                             /* not a leap year */
++    "FP1-2026112x-2-1A2B3C4D-tester",
++    "FP1-20261128-0-1A2B3C4D-tester",                             /* finger 0 */
++    "FP1-20261128-B-1A2B3C4D-tester",                             /* finger 11 */
++    "FP1-20261128-2-1A2B3C4G-tester",
++    "FP1-20261128_2-1A2B3C4D-tester",
++    "FP1-20261128-2_1A2B3C4D-tester",
++    "FP1-20261128-2-1A2B3C4D_tester",
++  };
++  const guint8 nul_uid[] = "FP1-20261128-2-1A2B3C4D-te\0ster";
++  const guint8 bad_utf8[] = "FP1-20261128-2-1A2B3C4D-te\xffster";
++  gsize i;
++
++  for (i = 0; i < G_N_ELEMENTS (valid); i++)
++    g_assert_true (elan_legacy_uid_valid ((const guint8 *) valid[i], strlen (valid[i])));
++  for (i = 0; i < G_N_ELEMENTS (invalid); i++)
++    g_assert_false (elan_legacy_uid_valid ((const guint8 *) invalid[i], strlen (invalid[i])));
++
++  g_assert_false (elan_legacy_uid_valid (nul_uid, sizeof (nul_uid) - 1));
++  g_assert_false (elan_legacy_uid_valid (bad_utf8, sizeof (bad_utf8) - 1));
++  g_assert_false (elan_legacy_uid_valid (NULL, UID_LEN));
++}
++
++static void
++test_parse_simple (void)
++{
++  g_autoptr(GError) error = NULL;
++  const guint8 ready[] = { 0x40, 0x03 }, busy[] = { 0x40, 0x00 };
++  const guint8 ack[] = { 0x40, 0x00 }, nak[] = { 0x40, 0x01 }, no_prefix[] = { 0x41, 0x00 };
++  const guint8 firmware[] = { 0x30, 0x14 }, firmware_new[] = { 0x30, 0x15 };
++  const guint8 dimensions[] = { 0x4f, 0x00, 0x4f, 0x00 }, dimensions_bad[] = { 0x4f, 0x00, 0x50, 0x00 };
++  const guint8 count[] = { 0x40, 0x0a }, count_bad[] = { 0x40, 0x0b };
++  gboolean flag = FALSE;
++  guint value = 99;
++
++  g_assert_true (elan_legacy_parse_ready (ready, 2, &flag, &error));
++  g_assert_true (flag);
++  g_assert_true (elan_legacy_parse_ready (busy, 2, &flag, &error));
++  g_assert_false (flag);
++  g_assert_false (elan_legacy_parse_ready (ready, 1, &flag, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++  g_clear_error (&error);
++
++  g_assert_true (elan_legacy_parse_ack (ack, 2, &error));
++  g_assert_false (elan_legacy_parse_ack (nak, 2, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++  g_clear_error (&error);
++  g_assert_false (elan_legacy_parse_ack (no_prefix, 2, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++  g_clear_error (&error);
++  g_assert_false (elan_legacy_parse_ack (ack, 0, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++  g_clear_error (&error);
++
++  g_assert_true (elan_legacy_parse_firmware (firmware, 2, &error));
++  g_assert_false (elan_legacy_parse_firmware (firmware_new, 2, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED);
++  g_clear_error (&error);
++  g_assert_false (elan_legacy_parse_firmware (firmware, 3, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++  g_clear_error (&error);
++
++  g_assert_true (elan_legacy_parse_dimensions (dimensions, 4, &error));
++  g_assert_false (elan_legacy_parse_dimensions (dimensions_bad, 4, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED);
++  g_clear_error (&error);
++  g_assert_false (elan_legacy_parse_dimensions (dimensions, 3, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED);
++  g_clear_error (&error);
++
++  g_assert_true (elan_legacy_parse_count (count, 2, &value, &error));
++  g_assert_cmpuint (value, ==, 10);
++  value = 99;
++  g_assert_false (elan_legacy_parse_count (count_bad, 2, &value, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++  g_assert_cmpuint (value, ==, 99);
++}
++
++static void
++test_parse_scan (void)
++{
++  g_autoptr(GError) error = NULL;
++  ElanLegacyScanResult result;
++  guint8 reply[2] = { 0x40, 0x00 };
++  guint slot;
++  guint status;
++
++  for (status = 0; status < 256; status++)
++    {
++      reply[1] = status;
++      g_assert_true (elan_legacy_parse_scan (reply, 2, &result, &slot, &error));
++      g_assert_no_error (error);
++
++      if (status < ELAN_LEGACY_MAX_PRINTS)
++        {
++          g_assert_cmpint (result, ==, ELAN_LEGACY_SCAN_MATCH);
++          g_assert_cmpuint (slot, ==, status);
++        }
++      else if (status == 0xfd)
++        {
++          g_assert_cmpint (result, ==, ELAN_LEGACY_SCAN_NO_MATCH);
++        }
++      else if (status >= 0x41 && status <= 0x44)
++        {
++          g_assert_cmpint (result, ==, ELAN_LEGACY_SCAN_RETRY_CENTER);
++        }
++      else
++        {
++          g_assert_cmpint (result, ==, ELAN_LEGACY_SCAN_RETRY);
++        }
++    }
++
++  reply[0] = 0x43;
++  g_assert_false (elan_legacy_parse_scan (reply, 2, &result, &slot, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++}
++
++static void
++test_parse_enroll_delete (void)
++{
++  g_autoptr(GError) error = NULL;
++  const guint8 ok[] = { 0x40, 0x00 }, retry[] = { 0x40, 0x41 };
++  const guint8 missing[] = { 0x40, 0xfe }, refused[] = { 0x40, 0x01 };
++  gboolean accepted = FALSE;
++
++  g_assert_true (elan_legacy_parse_enroll (ok, 2, &accepted, &error));
++  g_assert_true (accepted);
++  g_assert_true (elan_legacy_parse_enroll (retry, 2, &accepted, &error));
++  g_assert_false (accepted);
++  g_assert_false (elan_legacy_parse_enroll (ok, 1, &accepted, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++  g_clear_error (&error);
++
++  g_assert_true (elan_legacy_parse_delete (ok, 2, &error));
++  g_assert_false (elan_legacy_parse_delete (missing, 2, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_NOT_FOUND);
++  g_clear_error (&error);
++  g_assert_false (elan_legacy_parse_delete (refused, 2, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++}
++
++static void
++test_parse_info (void)
++{
++  g_autoptr(GError) error = NULL;
++  guint8 reply[ELAN_LEGACY_REPLY_MAX];
++  const guint8 *uid;
++  gsize uid_len, len;
++
++  len = info_reply (reply, UID, ELAN_LEGACY_REPLY_MAX);
++  g_assert_true (elan_legacy_parse_info (reply, len, &uid, &uid_len, &error));
++  g_assert_no_error (error);
++  g_assert_cmpmem (uid, uid_len, UID, UID_LEN);
++
++  len = info_reply (reply, UID, ELAN_LEGACY_INFO_SHORT);
++  g_assert_true (elan_legacy_parse_info (reply, len, &uid, &uid_len, &error));
++  g_assert_cmpmem (uid, uid_len, UID, UID_LEN);
++
++  /* Not written by libfprint: accepted, but without an identity. */
++  len = info_reply (reply, "WIN-0000000000000000000000000", ELAN_LEGACY_REPLY_MAX);
++  g_assert_true (elan_legacy_parse_info (reply, len, &uid, &uid_len, &error));
++  g_assert_null (uid);
++  g_assert_cmpuint (uid_len, ==, 0);
++
++  len = info_reply (reply, UID, ELAN_LEGACY_REPLY_MAX);
++  reply[3] = 0x01;
++  g_assert_true (elan_legacy_parse_info (reply, len, &uid, &uid_len, &error));
++  g_assert_null (uid);
++
++  memset (reply, 0, sizeof (reply));
++  reply[0] = 0x40;
++  g_assert_false (elan_legacy_parse_info (reply, ELAN_LEGACY_REPLY_MAX, &uid, &uid_len, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++  g_clear_error (&error);
++
++  memset (reply + 2, 0xff, sizeof (reply) - 2);
++  g_assert_false (elan_legacy_parse_info (reply, ELAN_LEGACY_REPLY_MAX, &uid, &uid_len, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++  g_clear_error (&error);
++
++  len = info_reply (reply, UID, ELAN_LEGACY_REPLY_MAX);
++  reply[6] = ELAN_LEGACY_UID_MAX + 1;
++  g_assert_false (elan_legacy_parse_info (reply, len, &uid, &uid_len, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++  g_clear_error (&error);
++
++  len = info_reply (reply, "FP1-20261328-2-1A2B3C4D-tester", ELAN_LEGACY_REPLY_MAX);
++  g_assert_false (elan_legacy_parse_info (reply, len, &uid, &uid_len, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++  g_clear_error (&error);
++
++  len = info_reply (reply, UID, ELAN_LEGACY_REPLY_MAX);
++  reply[1] = 0x01;
++  g_assert_false (elan_legacy_parse_info (reply, len, &uid, &uid_len, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++  g_clear_error (&error);
++
++  len = info_reply (reply, UID, ELAN_LEGACY_REPLY_MAX);
++  g_assert_false (elan_legacy_parse_info (reply, 63, &uid, &uid_len, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++}
++
++/*
++ * Every byte of a valid print info reply, set to every value, either fails
++ * cleanly or yields an identity that lies inside the reply and is valid.
++ */
++static void
++test_parse_info_mutations (void)
++{
++  const gsize sizes[] = { ELAN_LEGACY_INFO_SHORT, ELAN_LEGACY_REPLY_MAX };
++  gsize s, position;
++  guint value;
++
++  for (s = 0; s < G_N_ELEMENTS (sizes); s++)
++    for (position = 0; position < sizes[s]; position++)
++      for (value = 0; value < 256; value++)
++        {
++          g_autoptr(GError) error = NULL;
++          g_autofree guint8 *reply = g_malloc (sizes[s]);
++          guint8 base[ELAN_LEGACY_REPLY_MAX];
++          const guint8 *uid = NULL;
++          gsize uid_len = 0;
++
++          info_reply (base, UID, sizes[s]);
++          memcpy (reply, base, sizes[s]);
++          reply[position] = value;
++
++          if (elan_legacy_parse_info (reply, sizes[s], &uid, &uid_len, &error))
++            {
++              g_assert_no_error (error);
++              if (uid)
++                {
++                  g_assert_true (uid >= reply && uid + uid_len <= reply + sizes[s]);
++                  g_assert_true (elan_legacy_uid_valid (uid, uid_len));
++                }
++            }
++          else
++            {
++              g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++              g_assert_null (uid);
++            }
++        }
++}
++
++/* Short and oversized replies must be rejected without reading past them. */
++static void
++test_parse_lengths (void)
++{
++  gsize len;
++
++  for (len = 0; len <= ELAN_LEGACY_REPLY_MAX; len++)
++    {
++      g_autofree guint8 *reply = g_malloc0 (MAX (len, 1));
++      g_autoptr(GError) error = NULL;
++      ElanLegacyScanResult result;
++      const guint8 *uid;
++      gsize uid_len;
++      gboolean flag;
++      guint value;
++
++      if (len > 0)
++        reply[0] = 0x40;
++
++      g_assert_cmpint (elan_legacy_parse_ready (reply, len, &flag, NULL), ==, len == 2);
++      g_assert_cmpint (elan_legacy_parse_ack (reply, len, NULL), ==, len == 2);
++      g_assert_cmpint (elan_legacy_parse_count (reply, len, &value, NULL), ==, len == 2);
++      g_assert_cmpint (elan_legacy_parse_scan (reply, len, &result, &value, NULL), ==, len == 2);
++      g_assert_cmpint (elan_legacy_parse_enroll (reply, len, &flag, NULL), ==, len == 2);
++      g_assert_cmpint (elan_legacy_parse_delete (reply, len, NULL), ==, len == 2);
++      g_assert_false (elan_legacy_parse_info (reply, len, &uid, &uid_len, &error));
++    }
++}
++
++int
++main (int argc, char **argv)
++{
++  g_test_init (&argc, &argv, NULL);
++
++  g_test_add_func ("/elanmoc_legacy/proto/frames", test_frames);
++  g_test_add_func ("/elanmoc_legacy/proto/frame-identity", test_frame_identity);
++  g_test_add_func ("/elanmoc_legacy/proto/frame-bounds", test_frame_bounds);
++  g_test_add_func ("/elanmoc_legacy/proto/uid", test_uid);
++  g_test_add_func ("/elanmoc_legacy/proto/parse-simple", test_parse_simple);
++  g_test_add_func ("/elanmoc_legacy/proto/parse-scan", test_parse_scan);
++  g_test_add_func ("/elanmoc_legacy/proto/parse-enroll-delete", test_parse_enroll_delete);
++  g_test_add_func ("/elanmoc_legacy/proto/parse-info", test_parse_info);
++  g_test_add_func ("/elanmoc_legacy/proto/parse-info-mutations", test_parse_info_mutations);
++  g_test_add_func ("/elanmoc_legacy/proto/parse-lengths", test_parse_lengths);
++
++  return g_test_run ();
++}
+diff --git a/tests/elanmoc_legacy/test-suspend.c b/tests/elanmoc_legacy/test-suspend.c
+new file mode 100644
+index 0000000..91803c4
+--- /dev/null
++++ b/tests/elanmoc_legacy/test-suspend.c
+@@ -0,0 +1,456 @@
++/*
++ * ELAN 04f3:0c5e driver tests: system suspend and resume
++ * Copyright (C) 2026 Khatai Huseynzada
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "harness.h"
++#include "drivers/elanmoc_legacy/elanmoc_legacy_proto.h"
++
++#define DRIVER_DOMAIN "libfprint-elanmoc_legacy"
++
++/* The lock screen case: a verification is waiting when the system sleeps. */
++typedef struct
++{
++  FpDevice     *device;
++  GCancellable *cancellable;
++  GAsyncResult *verify;
++  GAsyncResult *suspend;
++} Run;
++
++static void
++request_suspend (gpointer data)
++{
++  Run *run = data;
++
++  fp_device_suspend (run->device, NULL, store_result, &run->suspend);
++}
++
++static void
++start_verify (Run *run, FpDevice *device)
++{
++  g_autoptr(FpPrint) print = make_print (device, TEST_UID);
++
++  run->device = device;
++  run->cancellable = g_cancellable_new ();
++  fp_device_verify (device, print, run->cancellable, NULL, NULL, NULL, store_result, &run->verify);
++}
++
++static void
++finish_suspend (Run *run, gboolean expect_success)
++{
++  g_autoptr(GError) error = NULL;
++
++  wait_result (&run->suspend);
++  g_assert_cmpint (fp_device_suspend_finish (run->device, run->suspend, &error), ==, expect_success);
++  if (expect_success)
++    g_assert_no_error (error);
++  else
++    g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED);
++  g_clear_object (&run->suspend);
++}
++
++static void
++resume (FpDevice *device)
++{
++  g_autoptr(GError) error = NULL;
++
++  g_assert_true (fp_device_resume_sync (device, NULL, &error));
++  g_assert_no_error (error);
++}
++
++static gboolean
++finish_verify (Run *run, gboolean *matched, GError **error)
++{
++  gboolean ok;
++
++  wait_result (&run->verify);
++  ok = fp_device_verify_finish (run->device, run->verify, matched, NULL, error);
++  g_clear_object (&run->verify);
++  g_clear_object (&run->cancellable);
++  return ok;
++}
++
++/* The sensor loses its scan state in USB suspend, so resume starts from a reset. */
++static void
++expect_reinit (void)
++{
++  expect_release ();
++  script_open (1);
++}
++
++static void
++expect_match_after_resume (void)
++{
++  expect_reinit ();
++  script_identify (1);
++  expect_scan ("40 00");
++  expect_out ("40 ff 12 00");
++  expect_reply_info (TEST_UID, ELAN_LEGACY_REPLY_MAX);
++}
++
++static void
++assert_matched (Run *run)
++{
++  g_autoptr(GError) error = NULL;
++  gboolean matched = FALSE;
++
++  g_assert_true (finish_verify (run, &matched, &error));
++  g_assert_no_error (error);
++  g_assert_true (matched);
++}
++
++static void
++test_idle (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  g_assert_true (fp_device_suspend_sync (fixture->device, NULL, &error));
++  g_assert_no_error (error);
++  resume (fixture->device);
++}
++
++static void
++test_during_scan (Fixture *fixture, gconstpointer data)
++{
++  Run run = { 0 };
++
++  script_identify (1);
++  expect_scan_hold ();
++  after_last_step (request_suspend, &run);
++  expect_out ("40 ff 02");
++
++  start_verify (&run, fixture->device);
++  finish_suspend (&run, TRUE);
++  run_pending ();
++  g_assert_null (run.verify);
++
++  expect_match_after_resume ();
++  resume (fixture->device);
++  assert_matched (&run);
++}
++
++static void
++test_before_scan (Fixture *fixture, gconstpointer data)
++{
++  Run run = { 0 };
++
++  expect_out ("40 ff 04");
++  expect_reply ("40 01");
++  after_last_step (request_suspend, &run);
++  expect_out ("40 ff 14 03");
++  expect_reply ("40 00");
++  expect_drain_empty ();
++
++  start_verify (&run, fixture->device);
++  finish_suspend (&run, TRUE);
++  run_pending ();
++  g_assert_null (run.verify);
++
++  expect_match_after_resume ();
++  resume (fixture->device);
++  assert_matched (&run);
++}
++
++static void
++test_abort_fails (Fixture *fixture, gconstpointer data)
++{
++  Run run = { 0 };
++
++  script_identify (1);
++  expect_scan_hold ();
++  after_last_step (request_suspend, &run);
++  expect_out_error ("40 ff 02", G_USB_DEVICE_ERROR_IO);
++
++  g_test_expect_message (DRIVER_DOMAIN, G_LOG_LEVEL_WARNING, "*Abort before suspend failed*");
++  start_verify (&run, fixture->device);
++  finish_suspend (&run, TRUE);
++  g_test_assert_expected_messages ();
++
++  expect_match_after_resume ();
++  resume (fixture->device);
++  assert_matched (&run);
++}
++
++static void
++test_cancel_while_suspended (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++  gboolean matched = TRUE;
++  Run run = { 0 };
++
++  script_identify (1);
++  expect_scan_hold ();
++  after_last_step (request_suspend, &run);
++  expect_out ("40 ff 02");
++
++  start_verify (&run, fixture->device);
++  finish_suspend (&run, TRUE);
++  g_cancellable_cancel (run.cancellable);
++  run_pending ();
++  g_assert_null (run.verify);
++
++  resume (fixture->device);
++  g_assert_false (finish_verify (&run, &matched, &error));
++  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
++  g_assert_false (matched);
++}
++
++static void
++test_after_match (Fixture *fixture, gconstpointer data)
++{
++  Run run = { 0 };
++
++  script_identify (1);
++  expect_scan ("40 00");
++  expect_out ("40 ff 12 00");
++  after_last_step (request_suspend, &run);
++  expect_reply_info (TEST_UID, ELAN_LEGACY_REPLY_MAX);
++
++  start_verify (&run, fixture->device);
++  finish_suspend (&run, TRUE);
++  assert_matched (&run);
++  resume (fixture->device);
++}
++
++static void
++test_device_lost_on_resume (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++  gboolean matched = TRUE;
++  Run run = { 0 };
++
++  script_identify (1);
++  expect_scan_hold ();
++  after_last_step (request_suspend, &run);
++  expect_out ("40 ff 02");
++
++  start_verify (&run, fixture->device);
++  finish_suspend (&run, TRUE);
++
++  expect_release_error (G_USB_DEVICE_ERROR_NO_DEVICE);
++  expect_reset_error (G_USB_DEVICE_ERROR_NO_DEVICE);
++  resume (fixture->device);
++  g_assert_false (finish_verify (&run, &matched, &error));
++  g_assert_error (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE);
++
++  /* The interface was never claimed again, so close must not release it. */
++  g_clear_error (&error);
++  expect_out_error ("40 ff 02", G_USB_DEVICE_ERROR_NO_DEVICE);
++  g_assert_false (fp_device_close_sync (fixture->device, NULL, &error));
++  g_assert_error (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE);
++}
++
++static void
++test_reinit_fails (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++  gboolean matched = TRUE;
++  Run run = { 0 };
++
++  script_identify (1);
++  expect_scan_hold ();
++  after_last_step (request_suspend, &run);
++  expect_out ("40 ff 02");
++
++  start_verify (&run, fixture->device);
++  finish_suspend (&run, TRUE);
++
++  expect_release ();
++  script_init_start ();
++  expect_out ("40 ff 00");
++  expect_reply ("40 03");
++  expect_out ("40 ff 14 03");
++  expect_reply_error (G_USB_DEVICE_ERROR_IO);
++  resume (fixture->device);
++  g_assert_false (finish_verify (&run, &matched, &error));
++  g_assert_error (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_IO);
++  g_assert_false (matched);
++}
++
++static void
++cancel_run (gpointer data)
++{
++  Run *run = data;
++
++  g_cancellable_cancel (run->cancellable);
++}
++
++static void
++test_cancel_during_reinit (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++  gboolean matched = TRUE;
++  Run run = { 0 };
++
++  script_identify (1);
++  expect_scan_hold ();
++  after_last_step (request_suspend, &run);
++  expect_out ("40 ff 02");
++
++  start_verify (&run, fixture->device);
++  finish_suspend (&run, TRUE);
++
++  expect_release ();
++  expect_reset ();
++  after_last_step (cancel_run, &run);
++  expect_claim ();
++  script_handshake (1);
++  resume (fixture->device);
++  g_assert_false (finish_verify (&run, &matched, &error));
++  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
++  g_assert_false (matched);
++}
++
++/*
++ * On some machines a wakeup event aborts the first suspend attempt and the
++ * system suspends again at once, while the sensor is still being initialized.
++ */
++static void
++test_suspend_during_reinit (Fixture *fixture, gconstpointer data)
++{
++  Run run = { 0 };
++
++  script_identify (1);
++  expect_scan_hold ();
++  after_last_step (request_suspend, &run);
++  expect_out ("40 ff 02");
++
++  start_verify (&run, fixture->device);
++  finish_suspend (&run, TRUE);
++
++  expect_release ();
++  expect_reset ();
++  after_last_step (request_suspend, &run);
++  expect_claim ();
++  script_handshake (1);
++  expect_out ("40 ff 04");
++  expect_reply ("40 01");
++  expect_out ("40 ff 14 03");
++  expect_reply ("40 00");
++  expect_drain_empty ();
++  resume (fixture->device);
++  finish_suspend (&run, TRUE);
++  run_pending ();
++  g_assert_null (run.verify);
++
++  expect_match_after_resume ();
++  resume (fixture->device);
++  assert_matched (&run);
++}
++
++static void
++request_suspend_enroll (gpointer data)
++{
++  Run *run = data;
++
++  g_assert_true (scan_is_held ());
++  fp_device_suspend (run->device, NULL, store_result, &run->suspend);
++}
++
++/*
++ * Enrollment cannot continue across suspend. The driver refuses, libfprint
++ * cancels the enrollment, and the device must still close once resumed.
++ */
++static void
++test_during_enroll (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(FpPrint) template = g_object_ref_sink (fp_print_new (fixture->device));
++  g_autoptr(GAsyncResult) enrolled = NULL;
++  g_autoptr(GAsyncResult) closed = NULL;
++  g_autoptr(FpPrint) print = NULL;
++  g_autoptr(GError) error = NULL;
++  Run run = { .device = fixture->device };
++
++  fp_print_set_username (template, "tester");
++  fp_print_set_finger (template, FP_FINGER_RIGHT_INDEX);
++
++  expect_out ("40 ff 04");
++  expect_reply ("40 00");
++  expect_drain_empty ();
++  expect_out ("40 ff 01 00 09 00 00");
++  expect_scan_hold ();
++  after_last_step (request_suspend_enroll, &run);
++  expect_out ("40 ff 02");
++
++  fp_device_enroll (fixture->device, template, NULL, NULL, NULL, NULL, store_result, &enrolled);
++  print = fp_device_enroll_finish (fixture->device, wait_result (&enrolled), &error);
++  g_assert_null (print);
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
++  finish_suspend (&run, FALSE);
++
++  fp_device_close (fixture->device, NULL, store_result, &closed);
++  run_pending ();
++  g_assert_null (closed);
++  g_assert_true (fp_device_is_open (fixture->device));
++
++  expect_out ("40 ff 02");
++  expect_release ();
++  resume (fixture->device);
++  g_clear_error (&error);
++  g_assert_true (fp_device_close_finish (fixture->device, wait_result (&closed), &error));
++  g_assert_no_error (error);
++  g_assert_false (fp_device_is_open (fixture->device));
++}
++
++/* Only the verification that spanned the sleep starts with a reset. */
++static void
++test_next_verify_after_resume (Fixture *fixture, gconstpointer data)
++{
++  Run run = { 0 };
++
++  script_identify (1);
++  expect_scan_hold ();
++  after_last_step (request_suspend, &run);
++  expect_out ("40 ff 02");
++
++  start_verify (&run, fixture->device);
++  finish_suspend (&run, TRUE);
++  expect_match_after_resume ();
++  resume (fixture->device);
++  assert_matched (&run);
++
++  script_identify (1);
++  expect_scan ("40 00");
++  expect_out ("40 ff 12 00");
++  expect_reply_info (TEST_UID, ELAN_LEGACY_REPLY_MAX);
++  start_verify (&run, fixture->device);
++  assert_matched (&run);
++}
++
++int
++main (int argc, char **argv)
++{
++  g_test_init (&argc, &argv, NULL);
++
++#define ADD(path, test) \
++  g_test_add ("/elanmoc_legacy/suspend/" path, Fixture, NULL, fixture_setup_open, test, fixture_teardown)
++
++  ADD ("idle", test_idle);
++  ADD ("during-scan", test_during_scan);
++  ADD ("before-scan", test_before_scan);
++  ADD ("abort-fails", test_abort_fails);
++  ADD ("cancel-while-suspended", test_cancel_while_suspended);
++  ADD ("after-match", test_after_match);
++  ADD ("device-lost-on-resume", test_device_lost_on_resume);
++  ADD ("reinit-fails", test_reinit_fails);
++  ADD ("cancel-during-reinit", test_cancel_during_reinit);
++  ADD ("suspend-during-reinit", test_suspend_during_reinit);
++  ADD ("next-verify-after-resume", test_next_verify_after_resume);
++  ADD ("during-enroll", test_during_enroll);
++
++  return g_test_run ();
++}
+diff --git a/tests/elanmoc_legacy/test-verify.c b/tests/elanmoc_legacy/test-verify.c
+new file mode 100644
+index 0000000..8cb509f
+--- /dev/null
++++ b/tests/elanmoc_legacy/test-verify.c
+@@ -0,0 +1,364 @@
++/*
++ * ELAN 04f3:0c5e driver tests: verification and identification
++ * Copyright (C) 2026 Khatai Huseynzada
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include "harness.h"
++#include "drivers/elanmoc_legacy/elanmoc_legacy.h"
++#include "drivers/elanmoc_legacy/elanmoc_legacy_proto.h"
++
++#define DRIVER_DOMAIN "libfprint-elanmoc_legacy"
++
++static gboolean
++verify (Fixture *fixture, const char *uid, gboolean *matched, GError **error)
++{
++  g_autoptr(FpPrint) print = make_print (fixture->device, uid);
++
++  return fp_device_verify_sync (fixture->device, print, NULL, NULL, NULL, matched, NULL, error);
++}
++
++static void
++assert_verify (Fixture *fixture, gboolean expect_match)
++{
++  g_autoptr(GError) error = NULL;
++  gboolean matched = !expect_match;
++
++  g_assert_true (verify (fixture, TEST_UID, &matched, &error));
++  g_assert_no_error (error);
++  g_assert_cmpint (matched, ==, expect_match);
++}
++
++static void
++assert_verify_error (Fixture *fixture, GQuark domain, gint code)
++{
++  g_autoptr(GError) error = NULL;
++  gboolean matched = TRUE;
++
++  g_assert_false (verify (fixture, TEST_UID, &matched, &error));
++  g_assert_error (error, domain, code);
++  g_assert_false (matched);
++}
++
++static void
++test_match (Fixture *fixture, gconstpointer data)
++{
++  script_identify (1);
++  expect_scan ("40 00");
++  expect_out ("40 ff 12 00");
++  expect_reply_info (TEST_UID, ELAN_LEGACY_REPLY_MAX);
++
++  assert_verify (fixture, TRUE);
++}
++
++static void
++test_match_short_info (Fixture *fixture, gconstpointer data)
++{
++  script_identify (2);
++  expect_scan ("40 07");
++  expect_out ("40 ff 12 07");
++  expect_reply_info (TEST_UID, ELAN_LEGACY_INFO_SHORT);
++
++  assert_verify (fixture, TRUE);
++}
++
++static void
++test_no_match (Fixture *fixture, gconstpointer data)
++{
++  script_identify (1);
++  expect_scan ("40 fd");
++
++  assert_verify (fixture, FALSE);
++}
++
++static void
++test_other_identity (Fixture *fixture, gconstpointer data)
++{
++  script_identify (1);
++  expect_scan ("40 00");
++  expect_out ("40 ff 12 00");
++  expect_reply_info (OTHER_UID, ELAN_LEGACY_REPLY_MAX);
++
++  assert_verify (fixture, FALSE);
++}
++
++static void
++test_foreign_record (Fixture *fixture, gconstpointer data)
++{
++  script_identify (1);
++  expect_scan ("40 00");
++  expect_out ("40 ff 12 00");
++  expect_reply_info ("WIN-S-1-5-21-0000000000-000", ELAN_LEGACY_REPLY_MAX);
++
++  assert_verify (fixture, FALSE);
++}
++
++static void
++test_empty_identity (Fixture *fixture, gconstpointer data)
++{
++  script_identify (1);
++  expect_scan ("40 00");
++  expect_out ("40 ff 12 00");
++  expect_reply_info ("", ELAN_LEGACY_REPLY_MAX);
++
++  assert_verify_error (fixture, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++}
++
++static void
++test_empty_sensor (Fixture *fixture, gconstpointer data)
++{
++  expect_out ("40 ff 04");
++  expect_reply ("40 00");
++
++  assert_verify (fixture, FALSE);
++}
++
++static void
++test_retry_center (Fixture *fixture, gconstpointer data)
++{
++  script_identify (1);
++  expect_scan ("40 42");
++
++  assert_verify_error (fixture, FP_DEVICE_RETRY, FP_DEVICE_RETRY_CENTER_FINGER);
++}
++
++static void
++test_retry_general (Fixture *fixture, gconstpointer data)
++{
++  script_identify (1);
++  expect_scan ("40 fb");
++
++  assert_verify_error (fixture, FP_DEVICE_RETRY, FP_DEVICE_RETRY_GENERAL);
++}
++
++/* A reply left over from an interrupted session must never decide a scan. */
++static void
++test_stale_replies (Fixture *fixture, gconstpointer data)
++{
++  expect_out ("40 ff 04");
++  expect_reply ("40 01");
++  expect_out ("40 ff 14 03");
++  expect_reply ("40 00");
++  expect_drain_stale ("40 00");
++  expect_drain_stale ("40 00");
++  expect_drain_empty ();
++  expect_out ("40 ff 03");
++  expect_scan ("40 fd");
++
++  g_test_expect_message (DRIVER_DOMAIN, G_LOG_LEVEL_WARNING, "*stale 2-byte scan reply*");
++  g_test_expect_message (DRIVER_DOMAIN, G_LOG_LEVEL_WARNING, "*stale 2-byte scan reply*");
++  assert_verify (fixture, FALSE);
++  g_test_assert_expected_messages ();
++}
++
++static void
++test_stale_flood (Fixture *fixture, gconstpointer data)
++{
++  expect_out ("40 ff 04");
++  expect_reply ("40 01");
++  expect_out ("40 ff 14 03");
++  expect_reply ("40 00");
++  for (guint i = 0; i < ELAN_LEGACY_DRAIN_MAX; i++)
++    {
++      expect_drain_stale ("40 00");
++      g_test_expect_message (DRIVER_DOMAIN, G_LOG_LEVEL_WARNING, "*stale 2-byte scan reply*");
++    }
++
++  assert_verify_error (fixture, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++  g_test_assert_expected_messages ();
++}
++
++static void
++test_scan_empty_packets (Fixture *fixture, gconstpointer data)
++{
++  script_identify (1);
++  for (guint i = 0; i < ELAN_LEGACY_EMPTY_READS_MAX; i++)
++    expect_scan ("");
++  expect_scan ("40 fd");
++
++  assert_verify (fixture, FALSE);
++}
++
++static void
++test_scan_transport_error (Fixture *fixture, gconstpointer data)
++{
++  script_identify (1);
++  expect_scan_error (G_USB_DEVICE_ERROR_NO_DEVICE);
++
++  assert_verify_error (fixture, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE);
++}
++
++static void
++test_info_transport_error (Fixture *fixture, gconstpointer data)
++{
++  script_identify (1);
++  expect_scan ("40 00");
++  expect_out ("40 ff 12 00");
++  expect_reply_error (G_USB_DEVICE_ERROR_TIMED_OUT);
++
++  assert_verify_error (fixture, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT);
++}
++
++static void
++cancel_now (gpointer cancellable)
++{
++  g_cancellable_cancel (cancellable);
++}
++
++static void
++cancel_when_held (gpointer cancellable)
++{
++  g_assert_true (scan_is_held ());
++  g_cancellable_cancel (cancellable);
++}
++
++/* abort_error: 0 when the abort command succeeds. */
++static void
++run_cancelled_verify (Fixture *fixture, gint abort_error, GError **error)
++{
++  g_autoptr(FpPrint) print = make_print (fixture->device, TEST_UID);
++  g_autoptr(GCancellable) cancellable = g_cancellable_new ();
++  g_autoptr(GAsyncResult) result = NULL;
++  gboolean matched = TRUE;
++
++  script_identify (1);
++  expect_scan_hold ();
++  after_last_step (cancel_when_held, cancellable);
++  if (abort_error)
++    expect_out_error ("40 ff 02", abort_error);
++  else
++    expect_out ("40 ff 02");
++
++  fp_device_verify (fixture->device, print, cancellable, NULL, NULL, NULL,
++                    store_result, &result);
++  g_assert_false (fp_device_verify_finish (fixture->device, wait_result (&result),
++                                           &matched, NULL, error));
++  g_assert_false (matched);
++}
++
++static void
++test_cancel (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  run_cancelled_verify (fixture, 0, &error);
++  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
++}
++
++static void
++test_cancel_abort_fails (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(GError) error = NULL;
++
++  g_test_expect_message (DRIVER_DOMAIN, G_LOG_LEVEL_WARNING, "*Abort after cancellation failed*");
++  run_cancelled_verify (fixture, G_USB_DEVICE_ERROR_IO, &error);
++  g_test_assert_expected_messages ();
++  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
++}
++
++static void
++test_cancel_before_scan (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(FpPrint) print = make_print (fixture->device, TEST_UID);
++  g_autoptr(GCancellable) cancellable = g_cancellable_new ();
++  g_autoptr(GError) error = NULL;
++  gboolean matched = TRUE;
++
++  expect_out ("40 ff 04");
++  expect_reply ("40 01");
++  after_last_step (cancel_now, cancellable);
++  expect_out ("40 ff 14 03");
++  expect_reply ("40 00");
++  expect_drain_empty ();
++
++  g_assert_false (fp_device_verify_sync (fixture->device, print, cancellable, NULL, NULL,
++                                         &matched, NULL, &error));
++  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
++}
++
++static void
++identify (Fixture *fixture, const char *reply_uid, const char *expected_uid)
++{
++  g_autoptr(GPtrArray) gallery = g_ptr_array_new_with_free_func (g_object_unref);
++  g_autoptr(FpPrint) match = NULL;
++  g_autoptr(FpPrint) scanned = NULL;
++  g_autoptr(GError) error = NULL;
++
++  g_ptr_array_add (gallery, make_print (fixture->device, OTHER_UID));
++  g_ptr_array_add (gallery, make_print (fixture->device, TEST_UID));
++
++  script_identify (2);
++  expect_scan ("40 01");
++  expect_out ("40 ff 12 01");
++  expect_reply_info (reply_uid, ELAN_LEGACY_REPLY_MAX);
++
++  g_assert_true (fp_device_identify_sync (fixture->device, gallery, NULL, NULL, NULL,
++                                          &match, &scanned, &error));
++  g_assert_no_error (error);
++  g_assert_nonnull (scanned);
++  if (expected_uid)
++    {
++      g_assert_nonnull (match);
++      g_assert_cmpstr (fp_print_get_description (match), ==, expected_uid);
++    }
++  else
++    {
++      g_assert_null (match);
++    }
++}
++
++static void
++test_identify_match (Fixture *fixture, gconstpointer data)
++{
++  identify (fixture, TEST_UID, TEST_UID);
++}
++
++static void
++test_identify_not_in_gallery (Fixture *fixture, gconstpointer data)
++{
++  identify (fixture, "FP1-20261128-2-55555555-stranger", NULL);
++}
++
++int
++main (int argc, char **argv)
++{
++  g_test_init (&argc, &argv, NULL);
++
++#define ADD(path, test) \
++  g_test_add ("/elanmoc_legacy/" path, Fixture, NULL, fixture_setup_open, test, fixture_teardown)
++
++  ADD ("verify/match", test_match);
++  ADD ("verify/match-short-info", test_match_short_info);
++  ADD ("verify/no-match", test_no_match);
++  ADD ("verify/other-identity", test_other_identity);
++  ADD ("verify/foreign-record", test_foreign_record);
++  ADD ("verify/empty-identity", test_empty_identity);
++  ADD ("verify/empty-sensor", test_empty_sensor);
++  ADD ("verify/retry-center", test_retry_center);
++  ADD ("verify/retry-general", test_retry_general);
++  ADD ("verify/stale-replies", test_stale_replies);
++  ADD ("verify/stale-flood", test_stale_flood);
++  ADD ("verify/scan-empty-packets", test_scan_empty_packets);
++  ADD ("verify/scan-transport-error", test_scan_transport_error);
++  ADD ("verify/info-transport-error", test_info_transport_error);
++  ADD ("verify/cancel", test_cancel);
++  ADD ("verify/cancel-abort-fails", test_cancel_abort_fails);
++  ADD ("verify/cancel-before-scan", test_cancel_before_scan);
++  ADD ("identify/match", test_identify_match);
++  ADD ("identify/not-in-gallery", test_identify_not_in_gallery);
++
++  return g_test_run ();
++}
+diff --git a/tests/meson.build b/tests/meson.build
+index d218e04..fb65a0e 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -469,3 +469,7 @@ if valgrind.found() and libfprint_sanitizers.length() == 0
+             'LIBFPRINT_TEST_WRAPPER=' + ' '.join(libfprint_wrapper),
+         ])
+ endif
++
++if 'elanmoc_legacy' in drivers
++    subdir('elanmoc_legacy')
++endif
+diff --git a/tools/elanmoc-legacy-migrate.c b/tools/elanmoc-legacy-migrate.c
+new file mode 100644
+index 0000000..72ce75b
+--- /dev/null
++++ b/tools/elanmoc-legacy-migrate.c
+@@ -0,0 +1,210 @@
++/*
++ * Move fprintd prints of the ELAN 04f3:0c5e sensor to the elanmoc_legacy driver
++ * Copyright (C) 2026 Khatai Huseynzada
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/*
++ * Releases up to 0.1.x drove this sensor from a patched "elanmoc" driver.
++ * fprintd keeps prints under <storage>/<user>/<driver>/<device>/<finger>, so
++ * the prints are rewritten for "elanmoc_legacy". The identity stored on the
++ * sensor is unchanged, so no new enrollment is needed. Old files are kept.
++ */
++
++#include <errno.h>
++#include <libfprint/fprint.h>
++#include <glib/gstdio.h>
++#include <string.h>
++
++#define OLD_DRIVER "elanmoc"
++#define NEW_DRIVER "elanmoc_legacy"
++#define DEFAULT_STORAGE "/var/lib/fprint"
++
++static gboolean dry_run;
++
++static FpPrint *
++convert_print (FpPrint *old, GError **error)
++{
++  g_autoptr(GVariant) data = NULL;
++  g_autoptr(GVariant) uid = NULL;
++  const gchar *description = fp_print_get_description (old);
++  guint8 reserved0, reserved1;
++  gint type;
++
++  g_object_get (old, "fpi-data", &data, "fpi-type", &type, NULL);
++
++  if (g_strcmp0 (fp_print_get_driver (old), OLD_DRIVER) != 0 ||
++      !fp_print_get_device_stored (old) ||
++      !data || !g_variant_check_format_string (data, "(yy@ay)", FALSE))
++    {
++      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                           "not an " OLD_DRIVER " on-sensor print");
++      return NULL;
++    }
++
++  g_variant_get (data, "(yy@ay)", &reserved0, &reserved1, &uid);
++  if (reserved0 != 0 || reserved1 != 0 || !g_str_has_prefix (description, "FP1-"))
++    {
++      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
++                           "print was not created by the 04f3:0c5e driver");
++      return NULL;
++    }
++
++  return g_object_new (FP_TYPE_PRINT,
++                       "driver", NEW_DRIVER,
++                       "device-id", fp_print_get_device_id (old),
++                       "device-stored", TRUE,
++                       "fpi-type", type,
++                       "fpi-data", data,
++                       "username", fp_print_get_username (old),
++                       "finger", fp_print_get_finger (old),
++                       "description", description,
++                       "enroll-date", fp_print_get_enroll_date (old),
++                       NULL);
++}
++
++typedef enum {
++  MIGRATE_FAILED,
++  MIGRATE_DONE,
++  MIGRATE_ALREADY_DONE,
++} MigrateResult;
++
++static MigrateResult
++migrate_file (const gchar *source, const gchar *target, GError **error)
++{
++  g_autofree guchar *contents = NULL;
++  g_autofree guchar *serialized = NULL;
++  g_autofree gchar *existing = NULL;
++
++  g_autoptr(FpPrint) old = NULL;
++  g_autoptr(FpPrint) print = NULL;
++  g_autofree gchar *target_dir = g_path_get_dirname (target);
++  gsize length, serialized_length, existing_length;
++
++  if (!g_file_get_contents (source, (gchar **) &contents, &length, error) ||
++      !(old = fp_print_deserialize (contents, length, error)) ||
++      !(print = convert_print (old, error)) ||
++      !fp_print_serialize (print, &serialized, &serialized_length, error))
++    return MIGRATE_FAILED;
++
++  if (g_file_get_contents (target, &existing, &existing_length, NULL))
++    {
++      if (existing_length == serialized_length &&
++          memcmp (existing, serialized, serialized_length) == 0)
++        return MIGRATE_ALREADY_DONE;
++
++      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_EXISTS,
++                           "a different print already exists at the target");
++      return MIGRATE_FAILED;
++    }
++
++  if (dry_run)
++    return MIGRATE_DONE;
++
++  if (g_mkdir_with_parents (target_dir, 0700) != 0)
++    {
++      g_set_error (error, G_IO_ERROR, g_io_error_from_errno (errno),
++                   "cannot create %s: %s", target_dir, g_strerror (errno));
++      return MIGRATE_FAILED;
++    }
++
++  if (!g_file_set_contents_full (target, (const gchar *) serialized, serialized_length,
++                                 G_FILE_SET_CONTENTS_CONSISTENT, 0600, error))
++    return MIGRATE_FAILED;
++
++  return MIGRATE_DONE;
++}
++
++/* Walks <storage>/<user>/elanmoc/<device>/<finger>; returns the failure count. */
++static guint
++migrate_tree (const gchar *storage, guint *migrated)
++{
++  g_autoptr(GDir) users = g_dir_open (storage, 0, NULL);
++  const gchar *user;
++  guint failures = 0;
++
++  while (users && (user = g_dir_read_name (users)))
++    {
++      g_autofree gchar *driver_dir = g_build_filename (storage, user, OLD_DRIVER, NULL);
++      g_autoptr(GDir) devices = g_dir_open (driver_dir, 0, NULL);
++      const gchar *device;
++
++      while (devices && (device = g_dir_read_name (devices)))
++        {
++          g_autofree gchar *device_dir = g_build_filename (driver_dir, device, NULL);
++          g_autoptr(GDir) fingers = g_dir_open (device_dir, 0, NULL);
++          const gchar *finger;
++
++          while (fingers && (finger = g_dir_read_name (fingers)))
++            {
++              g_autofree gchar *source = g_build_filename (device_dir, finger, NULL);
++              g_autofree gchar *target = g_build_filename (storage, user, NEW_DRIVER,
++                                                           device, finger, NULL);
++              g_autoptr(GError) error = NULL;
++
++              switch (migrate_file (source, target, &error))
++                {
++                case MIGRATE_DONE:
++                  g_print ("%s %s -> %s\n", dry_run ? "would migrate" : "migrated", source, target);
++                  (*migrated)++;
++                  break;
++
++                case MIGRATE_ALREADY_DONE:
++                  g_print ("already migrated %s\n", source);
++                  break;
++
++                case MIGRATE_FAILED:
++                  g_printerr ("skipped %s: %s\n", source, error->message);
++                  failures++;
++                  break;
++                }
++            }
++        }
++    }
++
++  return failures;
++}
++
++int
++main (int argc, char **argv)
++{
++  g_autoptr(GOptionContext) context = g_option_context_new ("[STORAGE]");
++  g_autoptr(GError) error = NULL;
++  const GOptionEntry entries[] = {
++    { "dry-run", 'n', 0, G_OPTION_ARG_NONE, &dry_run, "Only report what would change", NULL },
++    { NULL }
++  };
++  const gchar *storage = DEFAULT_STORAGE;
++  guint migrated = 0, failures;
++
++  g_option_context_set_summary (context,
++                                "Move fprintd prints of the ELAN 04f3:0c5e sensor from the "
++                                OLD_DRIVER " driver to " NEW_DRIVER ".\n"
++                                "Run as root while fprintd is stopped. Old files are kept.");
++  g_option_context_add_main_entries (context, entries, NULL);
++  if (!g_option_context_parse (context, &argc, &argv, &error) || argc > 2)
++    {
++      g_printerr ("%s\n", error ? error->message : "too many arguments");
++      return 2;
++    }
++  if (argc == 2)
++    storage = argv[1];
++
++  failures = migrate_tree (storage, &migrated);
++  g_print ("%u print(s) %s, %u skipped\n", migrated, dry_run ? "to migrate" : "migrated", failures);
++
++  return failures == 0 ? 0 : 1;
++}
+diff --git a/tools/meson.build b/tools/meson.build
+new file mode 100644
+index 0000000..5f4d89f
+--- /dev/null
++++ b/tools/meson.build
+@@ -0,0 +1,7 @@
++elanmoc_legacy_migrate = executable('elanmoc-legacy-migrate',
++    'elanmoc-legacy-migrate.c',
++    dependencies: [libfprint_dep, glib_dep],
++    c_args: common_cflags,
++    install: true,
++    install_dir: get_option('libexecdir') / meson.project_name(),
++)

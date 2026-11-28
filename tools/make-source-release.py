@@ -29,7 +29,7 @@ for line in manifest.read_text().splitlines():
     relative = Path(name)
     if relative.is_absolute() or '..' in relative.parts or relative == Path('.'):
         raise SystemExit(f'Unsafe manifest path: {name}')
-    if any(part in {'.git', 'build', 'build-audit', 'build-security', 'private', 'sessions', 'test-output', '__pycache__'}
+    if any(part in {'.git', 'build', 'build-sanitize', 'private', 'sessions', 'test-output', '__pycache__'}
            for part in relative.parts):
         raise SystemExit(f'Excluded release path: {name}')
     path = root / relative
@@ -47,6 +47,9 @@ if output.is_relative_to(root):
 output.mkdir(parents=True, exist_ok=True)
 stem = f'libfprint-elan-0c5e-{version}'
 target = output / f'{stem}.tar.gz'
+patches = sorted((root / 'patches').glob('0*.patch'))
+if not patches:
+    raise SystemExit('No patches found.')
 patch = output / f'elan-0c5e-fw3014-{version}.patch'
 arch_source = output / 'libfprint-elan-source.tar.gz'
 checksum = output / 'SHA256SUMS'
@@ -64,7 +67,7 @@ with target.open('xb') as raw:
                 info.uname = info.gname = ''
                 info.mtime = 0
                 archive.addfile(info, io.BytesIO(data))
-patch.write_bytes((root / 'patches/0001-elan-0c5e-fw3014.patch').read_bytes())
+patch.write_bytes(b''.join(p.read_bytes() for p in patches))
 subprocess.run([str(root / 'tools/export-arch-source.py'), '--output', str(arch_source)], check=True)
 expected = json.loads((root / 'PROVENANCE.json').read_text())['artifacts']['libfprint-elan-source.tar.gz']['sha256']
 if hashlib.sha256(arch_source.read_bytes()).hexdigest() != expected:
