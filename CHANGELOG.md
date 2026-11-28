@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.1 — 2026-11-29
+
+- Accept enrollments without a finger, username or date. libfprint allows a
+  client to leave them unset (the identity then reads
+  `FP1-00000000-0-00000000-nobody`), but the driver rejected finger 0 and
+  failed with the misleading error "Print identity is too long". fprintd
+  always sets these fields, so fprintd users were not affected.
+- The error for an identity the sensor cannot store now says so.
+- Two new tests; 78 driver tests in total.
+- `tools/fuzz.sh` fuzzes the protocol parsers with libFuzzer, ASan and UBSan
+  and checks their contracts, not only memory safety; 73.8 million inputs in
+  ten minutes found no error.
+- Arch recipe revision 9.
+
 ## 0.2.0 — 2026-11-28
 
 The sensor is now driven by a separate `elanmoc_legacy` driver; the upstream

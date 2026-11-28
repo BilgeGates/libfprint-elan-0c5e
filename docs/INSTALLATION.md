@@ -19,7 +19,7 @@ Building runs the offline tests and does not install anything. To install,
 close fingerprint settings and run:
 
 ```sh
-sudo pacman -U ./libfprint-elan-0c5e-1:1.94.100-8-x86_64.pkg.tar.zst
+sudo pacman -U ./libfprint-elan-0c5e-1:1.94.100-9-x86_64.pkg.tar.zst
 sudo systemctl restart fprintd.service
 ```
 

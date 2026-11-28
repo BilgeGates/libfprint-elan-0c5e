@@ -45,6 +45,15 @@ delete; the check was correct, and a test now covers it.
 - Every byte of 64- and 71-byte INFO replies is set to every value, every
   status value 0–255 is parsed, and every reply length is tried.
 - Mutation testing of driver, protocol and core; see [TESTING.md](TESTING.md).
+- libFuzzer (`tools/fuzz.sh`) on every reply parser and the identity check,
+  with ASan and UBSan and inputs copied to exact-size buffers. Besides memory
+  errors it aborts when a parser breaks its contract: an error exactly when it
+  fails, COUNT at most 10, a matched slot below 10, a returned identity inside
+  the reply and valid, and every valid identity reading back unchanged from the
+  INFO frame it is committed as. 73.8 million inputs in ten minutes: no error.
+- An automated security review of the driver, the migration tool, the Arch
+  scriptlet and the `fp-device.c` change (2026-11-28, low effort, one
+  researcher and a verification panel) reported no finding.
 - Identity frames are bounded at compile time: the longest accepted identity
   (57 bytes) fits the shortest accepted INFO reply.
 

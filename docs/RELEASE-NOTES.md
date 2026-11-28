@@ -1,3 +1,10 @@
+# 0.2.1
+
+Released 2026-11-29. Enrollment now works for libfprint clients that do not
+set a finger, username or date, such as the upstream umockdev test script.
+fprintd always sets them and was not affected. Arch recipe revision
+1:1.94.100-9.
+
 # 0.2.0
 
 Released 2026-11-28. The sensor moves from a patched `elanmoc` driver to its own

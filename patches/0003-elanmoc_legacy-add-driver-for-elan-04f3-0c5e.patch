@@ -1,6 +1,6 @@
 diff --git a/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.c b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.c
 new file mode 100644
-index 0000000..788a58e
+index 0000000..fa9466c
 --- /dev/null
 +++ b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.c
 @@ -0,0 +1,1187 @@
@@ -962,7 +962,7 @@ index 0000000..788a58e
 +    {
 +      fpi_device_enroll_complete (device, NULL,
 +                                  fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
-+                                                            "Print identity is too long"));
++                                                            "Print identity does not fit the sensor"));
 +      return;
 +    }
 +
@@ -1231,10 +1231,10 @@ index 0000000..42d4596
 +                      DEVICE_ELANMOC_LEGACY, FpDevice)
 diff --git a/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.c b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.c
 new file mode 100644
-index 0000000..5d1efbe
+index 0000000..a9d4e47
 --- /dev/null
 +++ b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.c
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,383 @@
 +/*
 + * ELAN 04f3:0c5e (firmware 0x3014) match-on-chip protocol
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -1418,8 +1418,9 @@ index 0000000..5d1efbe
 +    if (!g_ascii_isxdigit (uid[i]))
 +      return FALSE;
 +
++  /* FP_FINGER_UNKNOWN is valid: clients do not have to set the finger. */
 +  finger = g_ascii_xdigit_value (uid[13]);
-+  if (finger < FP_FINGER_FIRST || finger > FP_FINGER_LAST)
++  if (finger < FP_FINGER_UNKNOWN || finger > FP_FINGER_LAST)
 +    return FALSE;
 +
 +  return date == 0 || g_date_valid_dmy ((GDateDay) (date % 100),
@@ -2652,10 +2653,10 @@ index 0000000..243a9fd
 +)
 diff --git a/tests/elanmoc_legacy/test-enroll-delete.c b/tests/elanmoc_legacy/test-enroll-delete.c
 new file mode 100644
-index 0000000..a3b21d9
+index 0000000..3d34e84
 --- /dev/null
 +++ b/tests/elanmoc_legacy/test-enroll-delete.c
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,389 @@
 +/*
 + * ELAN 04f3:0c5e driver tests: enrollment and deletion
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -2755,6 +2756,29 @@ index 0000000..a3b21d9
 +  g_assert_cmpstr (fp_print_get_description (print), ==, captured_identity ());
 +  g_assert_cmpstr (fp_print_get_username (print), ==, "tester");
 +  g_assert_cmpint (fp_print_get_finger (print), ==, FP_FINGER_RIGHT_INDEX);
++}
++
++/* A client may leave finger, username and date unset; libfprint allows it. */
++static void
++test_enroll_no_metadata (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(FpPrint) template = g_object_ref_sink (fp_print_new (fixture->device));
++  g_autoptr(FpPrint) print = NULL;
++  g_autoptr(GError) error = NULL;
++
++  expect_out ("40 ff 04");
++  expect_reply ("40 00");
++  expect_drain_empty ();
++  for (guint stage = 0; stage < ELAN_LEGACY_ENROLL_STAGES; stage++)
++    expect_stage (0, stage, "40 00");
++  expect_out_identity (0x11);
++  expect_reply ("40 00");
++
++  print = fp_device_enroll_sync (fixture->device, template, NULL, NULL, NULL, &error);
++  g_assert_no_error (error);
++  g_assert_nonnull (print);
++  g_assert_cmpstr (captured_identity (), ==, "FP1-00000000-0-00000000-nobody");
++  g_assert_cmpstr (fp_print_get_description (print), ==, captured_identity ());
 +}
 +
 +static void
@@ -3003,6 +3027,7 @@ index 0000000..a3b21d9
 +  g_test_add ("/elanmoc_legacy/" path, Fixture, NULL, fixture_setup_open, test, fixture_teardown)
 +
 +  ADD ("enroll/ok", test_enroll);
++  ADD ("enroll/no-metadata", test_enroll_no_metadata);
 +  ADD ("enroll/full", test_enroll_full);
 +  ADD ("enroll/commit-refused", test_enroll_commit_refused);
 +  ADD ("enroll/cancel", test_enroll_cancel);
@@ -3530,7 +3555,7 @@ index 0000000..3299467
 +}
 diff --git a/tests/elanmoc_legacy/test-proto.c b/tests/elanmoc_legacy/test-proto.c
 new file mode 100644
-index 0000000..f71f269
+index 0000000..fa5c71a
 --- /dev/null
 +++ b/tests/elanmoc_legacy/test-proto.c
 @@ -0,0 +1,419 @@
@@ -3656,6 +3681,7 @@ index 0000000..f71f269
 +    "FP1-00000000-1-00000000-",
 +    "FP1-20240229-A-abcdef01-x",
 +    "FP1-20261128-2-1A2B3C4D-123456789012345678901234567890123",
++    "FP1-00000000-0-00000000-nobody",                             /* no metadata */
 +  };
 +  const char *invalid[] = {
 +    "FP1-20261128-2-1A2B3C4D",                                    /* too short */
@@ -3664,7 +3690,6 @@ index 0000000..f71f269
 +    "FP1-20261328-2-1A2B3C4D-tester",                             /* month 13 */
 +    "FP1-20230229-2-1A2B3C4D-tester",                             /* not a leap year */
 +    "FP1-2026112x-2-1A2B3C4D-tester",
-+    "FP1-20261128-0-1A2B3C4D-tester",                             /* finger 0 */
 +    "FP1-20261128-B-1A2B3C4D-tester",                             /* finger 11 */
 +    "FP1-20261128-2-1A2B3C4G-tester",
 +    "FP1-20261128_2-1A2B3C4D-tester",
