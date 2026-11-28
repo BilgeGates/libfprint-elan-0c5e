@@ -99,6 +99,29 @@ test_enroll (Fixture *fixture, gconstpointer data)
   g_assert_cmpint (fp_print_get_finger (print), ==, FP_FINGER_RIGHT_INDEX);
 }
 
+/* A client may leave finger, username and date unset; libfprint allows it. */
+static void
+test_enroll_no_metadata (Fixture *fixture, gconstpointer data)
+{
+  g_autoptr(FpPrint) template = g_object_ref_sink (fp_print_new (fixture->device));
+  g_autoptr(FpPrint) print = NULL;
+  g_autoptr(GError) error = NULL;
+
+  expect_out ("40 ff 04");
+  expect_reply ("40 00");
+  expect_drain_empty ();
+  for (guint stage = 0; stage < ELAN_LEGACY_ENROLL_STAGES; stage++)
+    expect_stage (0, stage, "40 00");
+  expect_out_identity (0x11);
+  expect_reply ("40 00");
+
+  print = fp_device_enroll_sync (fixture->device, template, NULL, NULL, NULL, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (print);
+  g_assert_cmpstr (captured_identity (), ==, "FP1-00000000-0-00000000-nobody");
+  g_assert_cmpstr (fp_print_get_description (print), ==, captured_identity ());
+}
+
 static void
 test_enroll_full (Fixture *fixture, gconstpointer data)
 {
@@ -345,6 +368,7 @@ main (int argc, char **argv)
   g_test_add ("/elanmoc_legacy/" path, Fixture, NULL, fixture_setup_open, test, fixture_teardown)
 
   ADD ("enroll/ok", test_enroll);
+  ADD ("enroll/no-metadata", test_enroll_no_metadata);
   ADD ("enroll/full", test_enroll_full);
   ADD ("enroll/commit-refused", test_enroll_commit_refused);
   ADD ("enroll/cancel", test_enroll_cancel);

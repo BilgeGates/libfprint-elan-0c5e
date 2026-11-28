@@ -181,8 +181,9 @@ elan_legacy_uid_valid (const guint8 *uid, gsize uid_len)
     if (!g_ascii_isxdigit (uid[i]))
       return FALSE;
 
+  /* FP_FINGER_UNKNOWN is valid: clients do not have to set the finger. */
   finger = g_ascii_xdigit_value (uid[13]);
-  if (finger < FP_FINGER_FIRST || finger > FP_FINGER_LAST)
+  if (finger < FP_FINGER_UNKNOWN || finger > FP_FINGER_LAST)
     return FALSE;
 
   return date == 0 || g_date_valid_dmy ((GDateDay) (date % 100),

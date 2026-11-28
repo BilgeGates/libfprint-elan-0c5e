@@ -120,6 +120,7 @@ test_uid (void)
     "FP1-00000000-1-00000000-",
     "FP1-20240229-A-abcdef01-x",
     "FP1-20261128-2-1A2B3C4D-123456789012345678901234567890123",
+    "FP1-00000000-0-00000000-nobody",                             /* no metadata */
   };
   const char *invalid[] = {
     "FP1-20261128-2-1A2B3C4D",                                    /* too short */
@@ -128,7 +129,6 @@ test_uid (void)
     "FP1-20261328-2-1A2B3C4D-tester",                             /* month 13 */
     "FP1-20230229-2-1A2B3C4D-tester",                             /* not a leap year */
     "FP1-2026112x-2-1A2B3C4D-tester",
-    "FP1-20261128-0-1A2B3C4D-tester",                             /* finger 0 */
     "FP1-20261128-B-1A2B3C4D-tester",                             /* finger 11 */
     "FP1-20261128-2-1A2B3C4G-tester",
     "FP1-20261128_2-1A2B3C4D-tester",

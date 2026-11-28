@@ -956,7 +956,7 @@ elanmoc_legacy_enroll (FpDevice *device)
     {
       fpi_device_enroll_complete (device, NULL,
                                   fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
-                                                            "Print identity is too long"));
+                                                            "Print identity does not fit the sensor"));
       return;
     }
 
