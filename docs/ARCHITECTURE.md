@@ -22,7 +22,7 @@ matching algorithm, fprintd and the desktop are unchanged.
 | Part | Responsibility |
 | --- | --- |
 | `drivers/elanmoc_legacy/elanmoc_legacy_proto.c` | Builds command frames and validates replies. No I/O, no state. |
-| `drivers/elanmoc_legacy/elanmoc_legacy.c` | The `FpDevice` subclass: state machines, USB transfers, cancellation, suspend and resume. |
+| `drivers/elanmoc_legacy/elanmoc_legacy*.c` | The `FpDevice` subclass, split into device and lifecycle, USB, matching, and storage. |
 | `fp-device.c` (core patch) | Lets a device be closed while the system is suspended. |
 | `fpi-device.c` (core patch) | Skips sysfs wakeup setup for emulated USB devices, used by the tests. |
 | `tools/elanmoc-legacy-migrate.c` | Moves fprintd records from the `elanmoc` to the `elanmoc_legacy` driver name. |
@@ -77,6 +77,12 @@ driver restores a known state the same way an open does.
 
 ## State machines
 
+While a scan waits for a finger the driver reports the finger status
+"needed", and "present" once the sensor has answered, like other drivers.
+
+While a scan waits, the finger status is "needed"; once the sensor answers it
+is "present".
+
 All USB traffic goes through one exchange helper, which sends a frame and reads
 a reply from the command endpoint (5 s timeout), the scan endpoint (no timeout,
 cancellable) or the scan endpoint with a 20 ms drain timeout.
@@ -88,7 +94,10 @@ cancellable) or the scan endpoint with a 20 ms drain timeout.
 - **Enroll**: COUNT (10 prints → storage full), drain, nine accepted scan
   stages, COMMIT of the identity.
 - **Delete**: identity check before any traffic, COUNT, DELETE, COUNT again;
-  the count must fall by exactly one.
+  the count must fall by exactly one. A print the sensor does not hold counts
+  as deleted, as in the synaptics and goodixmoc drivers. A print the sensor does not hold (empty
+  sensor, or DELETE answers `40 fe`) counts as deleted, as in the synaptics
+  and goodixmoc drivers.
 - **Clear**: CLEAR, initialization, then the COUNT read by it must be 0.
 - **Close**: ABORT, release the interface.
 

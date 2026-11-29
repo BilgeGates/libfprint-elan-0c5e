@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.2 — 2026-11-29
+
+Driver behaviour aligned with the other match-on-chip drivers in libfprint:
+
+- Deleting a print the sensor does not hold succeeds, as in the synaptics and
+  goodixmoc drivers. Before, the driver failed with "not found", so fprintd
+  refused to enroll a finger again after the sensor storage had been cleared
+  (for example by Windows or by a clear in another session).
+- Report the finger status: "needed" while a scan waits for a finger and
+  "present" once the sensor has reported one, so desktops can prompt for it.
+- The driver is split into smaller files by responsibility, and the test
+  harness into the USB transcript and the fixtures. No behaviour change.
+- 79 driver tests in total.
+- Arch recipe revision 10.
+
 ## 0.2.1 — 2026-11-29
 
 - Accept enrollments without a finger, username or date. libfprint allows a

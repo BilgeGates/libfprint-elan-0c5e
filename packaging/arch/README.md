@@ -1,6 +1,6 @@
 # Arch source recipe
 
-Builds `libfprint-elan-0c5e 1:1.94.100-9` with only the `elanmoc_legacy`
+Builds `libfprint-elan-0c5e 1:1.94.100-10` with only the `elanmoc_legacy`
 driver. Generate the source archive from the repository root, then build:
 
 ```sh

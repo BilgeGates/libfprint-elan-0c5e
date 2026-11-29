@@ -1,6 +1,6 @@
 {
   "project": "libfprint-elan-0c5e",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "target": {
     "model": "HP ProBook 450 G8",
     "usb_id": "04f3:0c5e",
@@ -22,10 +22,10 @@
       "sha256": "052058cddaa8838fe37795b0ce1fa3756ae2fdd08b53c6b573e5738c9288aca3"
     },
     "patches/0003-elanmoc_legacy-add-driver-for-elan-04f3-0c5e.patch": {
-      "sha256": "e4523676e8c0bc20861aadc836e457356cafedfca8874b9588f84668b0106aef"
+      "sha256": "13676388924744ec51d9f05c8230cad88ecb8d6e46b42ecdab95b9d3a1dcf5e8"
     },
     "libfprint-elan-source.tar.gz": {
-      "sha256": "8d51fbe072ec186e63c14fc8a42b7aaad021ae13deced2e89e281a18cb1fc273"
+      "sha256": "18b8243880f8bc3f6068afa73781c45bb99f655c3dd4e6db17871a39439948c9"
     }
   },
   "later_user_reports": [
@@ -37,7 +37,7 @@
     "independent": false,
     "physical_sensor_used": false,
     "report": "docs/SECURITY-AUDIT.md",
-    "driver_tests": 78,
+    "driver_tests": 79,
     "core_tests_added": 3,
     "sanitizers": "address,undefined,leak",
     "static_analysis": [
@@ -52,7 +52,7 @@
     "fprintd": "1.94.5-2"
   },
   "arch_package": {
-    "version": "1:1.94.100-9",
+    "version": "1:1.94.100-10",
     "prebuilt_binary_distributed": false,
     "migrates_records_from": "elanmoc",
     "hardware_feedback": "0.2.0 tested on the target 2026-11-28: migration, suspend with a waiting verification, fprintd delete, clear and enrollment; see docs/TESTING.md."

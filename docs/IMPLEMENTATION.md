@@ -7,14 +7,20 @@ Paths are relative to the bundled `libfprint/` tree. The same changes are in
 
 | File | Responsibility |
 | --- | --- |
+| `libfprint/drivers/elanmoc_legacy/elanmoc_legacy.{c,h}` | Device type, initialization, open, close, cancel, suspend and resume |
+| `libfprint/drivers/elanmoc_legacy/elanmoc_legacy_usb.c` | USB exchanges, draining, starting and aborting scans |
+| `libfprint/drivers/elanmoc_legacy/elanmoc_legacy_match.c` | Verify and identify |
+| `libfprint/drivers/elanmoc_legacy/elanmoc_legacy_storage.c` | Enroll, delete and clear storage |
+| `libfprint/drivers/elanmoc_legacy/elanmoc_legacy_private.h` | Device structure and functions shared by these files |
 | `libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.{c,h}` | Command frames, identity frames, `FP1-` identity validation, reply parsers |
-| `libfprint/drivers/elanmoc_legacy/elanmoc_legacy.{c,h}` | Device type, state machines, USB exchange, cancel, suspend and resume |
 | `libfprint/fp-device.c`, `fp-device-private.h` | Deferred close while suspended |
 | `libfprint/fpi-device.c` | Skip sysfs wakeup setup for emulated USB devices |
 | `libfprint/fprint-list-udev-hwdb.c` | Remove 0c5e from the unsupported-device list |
 | `meson.build`, `libfprint/meson.build` | Register the driver |
 | `tools/elanmoc-legacy-migrate.c`, `tools/meson.build` | fprintd record migration, installed to `libexecdir/libfprint` |
-| `tests/elanmoc_legacy/harness.{c,h}` | Strict USB transcript used by all driver tests |
+| `tests/elanmoc_legacy/transcript.c` | Strict USB transcript: scripted steps and the GUsb replacements |
+| `tests/elanmoc_legacy/harness.{c,h}` | Test fixtures and helpers |
+| `tests/fuzz/fuzz-proto.c`, `tools/fuzz.sh` | libFuzzer target for the protocol parsers |
 | `tests/elanmoc_legacy/test-*.c` | Protocol, open, verify, enroll/delete, suspend and migration tests |
 | `tests/test-fpi-device.c` | Three core tests for closing a suspended device |
 
@@ -22,16 +28,16 @@ Paths are relative to the bundled `libfprint/` tree. The same changes are in
 
 - `init_run_state()` is the only initialization. Open runs it directly; after
   resume and after clear it runs as a child state machine through
-  `start_init()`. Every state handler records its machine in `task_ssm`, so
+  `legacy_start_init()`. Every state handler records its machine in `task_ssm`, so
   replies always reach the machine that is running.
-- `exchange_full()` is the only place that submits USB transfers. It selects
+- `exchange_full()` in `elanmoc_legacy_usb.c` is the only place that submits USB transfers. It selects
   endpoint, timeout and cancellable from the exchange kind and retries a
   zero-length reply up to three times.
-- `exchange_checked()` handles every reply that needs only a parser: on success
+- `legacy_exchange_checked()` handles every reply that needs only a parser: on success
   the state machine advances, otherwise it fails with the parser's error.
-- `task_done()` completes every action and then any suspend that was waiting
+- `legacy_task_done()` completes every action and then any suspend that was waiting
   for it.
-- `print_set_identity()` builds every print the driver returns, from enrollment
+- `legacy_print_set_identity()` builds every print the driver returns, from enrollment
   or from the identity read after a match. `print_get_uid()` reads a stored
   print for deletion and rejects unknown formats. Verification compares the
   complete stored data with `fp_print_equal()`, so a print in another format
