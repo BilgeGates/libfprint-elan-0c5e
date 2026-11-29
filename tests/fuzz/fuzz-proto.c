@@ -17,10 +17,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-/*
- * Every input is treated as an untrusted USB reply and as a stored identity.
- * Besides memory errors, the target aborts when a parser breaks its contract.
- */
+/* Besides memory errors, the target aborts when a parser breaks its contract. */
 
 #include <stdlib.h>
 #include <string.h>

@@ -17,12 +17,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-/*
- * Releases up to 0.1.x drove this sensor from a patched "elanmoc" driver.
- * fprintd keeps prints under <storage>/<user>/<driver>/<device>/<finger>, so
- * the prints are rewritten for "elanmoc_legacy". The identity stored on the
- * sensor is unchanged, so no new enrollment is needed. Old files are kept.
- */
+/* Up to 0.1.x fprintd stored these prints under the "elanmoc" driver name. */
 
 #include <errno.h>
 #include <libfprint/fprint.h>

@@ -328,10 +328,6 @@ test_parse_info (void)
   g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
 }
 
-/*
- * Every byte of a valid print info reply, set to every value, either fails
- * cleanly or yields an identity that lies inside the reply and is valid.
- */
 static void
 test_parse_info_mutations (void)
 {

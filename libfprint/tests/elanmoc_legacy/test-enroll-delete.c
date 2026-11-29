@@ -232,6 +232,7 @@ test_delete (Fixture *fixture, gconstpointer data)
   g_assert_no_error (error);
 }
 
+/* fprintd refuses to re-enroll a finger whose old print fails to delete. */
 static void
 test_delete_not_found (Fixture *fixture, gconstpointer data)
 {
@@ -239,8 +240,8 @@ test_delete_not_found (Fixture *fixture, gconstpointer data)
 
   expect_delete ("40 fe");
 
-  g_assert_false (delete (fixture, TEST_UID, &error));
-  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_NOT_FOUND);
+  g_assert_true (delete (fixture, TEST_UID, &error));
+  g_assert_no_error (error);
 }
 
 static void
@@ -264,8 +265,8 @@ test_delete_sensor_empty (Fixture *fixture, gconstpointer data)
   expect_out ("40 ff 04");
   expect_reply ("40 00");
 
-  g_assert_false (delete (fixture, TEST_UID, &error));
-  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_NOT_FOUND);
+  g_assert_true (delete (fixture, TEST_UID, &error));
+  g_assert_no_error (error);
 }
 
 static void
@@ -292,7 +293,6 @@ test_clear (Fixture *fixture, gconstpointer data)
 {
   g_autoptr(GError) error = NULL;
 
-  /* Clearing resets the firmware's scan state, so the sensor is initialized again. */
   expect_out ("40 ff 98");
   expect_reply ("40 00");
   expect_release ();

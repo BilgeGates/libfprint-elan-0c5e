@@ -21,10 +21,7 @@
 
 #include "drivers_api.h"
 
-/*
- * Each test lists the exact USB traffic it expects. A transfer that does not
- * match the next step, or a step left unused at the end, fails the test.
- */
+/* Each test scripts the exact USB traffic; any mismatch or leftover step fails. */
 
 #define TEST_UID "FP1-20261128-2-1A2B3C4D-tester"
 #define OTHER_UID "FP1-20261128-2-99999999-tester"
@@ -62,6 +59,7 @@ void script_open (guint count);
 void script_close (void);
 void script_identify (guint count);
 
+void     transcript_finish (void);
 gboolean scan_is_held (void);
 void     scan_release (const char *hex);
 

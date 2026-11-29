@@ -315,10 +315,7 @@ test_cancel_during_reinit (Fixture *fixture, gconstpointer data)
   g_assert_false (matched);
 }
 
-/*
- * On some machines a wakeup event aborts the first suspend attempt and the
- * system suspends again at once, while the sensor is still being initialized.
- */
+/* A wakeup event can abort the first suspend attempt; the retry hits the init. */
 static void
 test_suspend_during_reinit (Fixture *fixture, gconstpointer data)
 {
@@ -361,10 +358,6 @@ request_suspend_enroll (gpointer data)
   fp_device_suspend (run->device, NULL, store_result, &run->suspend);
 }
 
-/*
- * Enrollment cannot continue across suspend. The driver refuses, libfprint
- * cancels the enrollment, and the device must still close once resumed.
- */
 static void
 test_during_enroll (Fixture *fixture, gconstpointer data)
 {

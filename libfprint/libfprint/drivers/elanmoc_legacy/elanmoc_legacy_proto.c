@@ -332,11 +332,7 @@ elan_legacy_parse_delete (const guint8 *reply, gsize len, GError **error)
   return TRUE;
 }
 
-/*
- * On success *uid points into @reply. It is NULL when the matched record was
- * not written by this driver (for example by Windows); such a record must not
- * authenticate anyone.
- */
+/* *uid is NULL for a record this driver did not write, e.g. by Windows. */
 gboolean
 elan_legacy_parse_info (const guint8  *reply,
                         gsize          len,

@@ -65,6 +65,36 @@ test_match (Fixture *fixture, gconstpointer data)
 }
 
 static void
+release_when_finger_needed (gpointer data)
+{
+  FpDevice *device = data;
+
+  g_assert_cmpint (fp_device_get_finger_status (device), ==, FP_FINGER_STATUS_NEEDED);
+  scan_release ("40 00");
+}
+
+static void
+assert_finger_present (gpointer data)
+{
+  g_assert_cmpint (fp_device_get_finger_status (FP_DEVICE (data)), ==, FP_FINGER_STATUS_PRESENT);
+}
+
+static void
+test_finger_status (Fixture *fixture, gconstpointer data)
+{
+  script_identify (1);
+  expect_scan_hold ();
+  after_last_step (release_when_finger_needed, fixture->device);
+  expect_out ("40 ff 12 00");
+  after_last_step (assert_finger_present, fixture->device);
+  expect_reply_info (TEST_UID, ELAN_LEGACY_REPLY_MAX);
+
+  g_assert_cmpint (fp_device_get_finger_status (fixture->device), ==, FP_FINGER_STATUS_NONE);
+  assert_verify (fixture, TRUE);
+  g_assert_cmpint (fp_device_get_finger_status (fixture->device), ==, FP_FINGER_STATUS_NONE);
+}
+
+static void
 test_match_short_info (Fixture *fixture, gconstpointer data)
 {
   script_identify (2);
@@ -341,6 +371,7 @@ main (int argc, char **argv)
   g_test_add ("/elanmoc_legacy/" path, Fixture, NULL, fixture_setup_open, test, fixture_teardown)
 
   ADD ("verify/match", test_match);
+  ADD ("verify/finger-status", test_finger_status);
   ADD ("verify/match-short-info", test_match_short_info);
   ADD ("verify/no-match", test_no_match);
   ADD ("verify/other-identity", test_other_identity);
