@@ -87,6 +87,35 @@ first suspend attempt, no S0ix residency, and an embedded-controller CPU limit
 after long sleeps — were checked against the timestamps and did not coincide
 with the failures above.
 
+### Matching under different conditions (0.2.2, 2026-11-29)
+
+Ten verifications per case against one enrolled right index finger,
+through fprintd. Matching is done by the sensor firmware; the driver only
+reports its result.
+
+| Case | Matched |
+| --- | --- |
+| Normal touch | 10/10 |
+| Dry, cold finger | 10/10 |
+| Rotated about 45° | 1/10 |
+| Fingertip only | 0/10 |
+| Wet finger | 1/10 |
+| Other finger of the same user (left index) | 0/10 |
+| Other finger of the same user (right thumb) | 0/10 |
+| Another person | 0/9, one attempt timed out |
+
+After a new enrollment that varied the placement over the nine stages:
+normal 10/10, rotated 8/10, fingertip 10/10, wet 4/10, dry 9/10, other
+fingers and another person 0/30.
+
+Suspend with a waiting verification, 0.2.2: 3/3, and 3/3 control
+verifications after resume.
+
+No other finger was accepted in 29 attempts. That is too few to estimate a
+false-accept rate. Rotated, partial and wet touches are mostly rejected by
+the 79×79 sensor; varying the placement during the nine enrollment stages
+should help.
+
 ### Fault seen with 0.1.2 (2026-11-28)
 
 After suspend with the lock screen waiting for a finger, authentication did not
