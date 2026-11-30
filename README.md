@@ -3,7 +3,7 @@
 libfprint driver for the **ELAN USB `04f3:0c5e` fingerprint sensor, firmware
 `3014`**, tested on an **HP ProBook 450 G8 running Arch Linux**.
 
-**Version 0.2.2.** A community driver built on libfprint, not an official HP or
+**Version 0.2.3.** A community driver built on libfprint, not an official HP or
 upstream libfprint release. Matching runs in the sensor's firmware; no Windows
 driver is needed.
 

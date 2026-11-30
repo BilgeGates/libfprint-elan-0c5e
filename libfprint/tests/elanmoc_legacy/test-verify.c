@@ -166,10 +166,19 @@ test_retry_center (Fixture *fixture, gconstpointer data)
 }
 
 static void
-test_retry_general (Fixture *fixture, gconstpointer data)
+test_retry_remove (Fixture *fixture, gconstpointer data)
 {
   script_identify (1);
   expect_scan ("40 fb");
+
+  assert_verify_error (fixture, FP_DEVICE_RETRY, FP_DEVICE_RETRY_REMOVE_FINGER);
+}
+
+static void
+test_retry_general (Fixture *fixture, gconstpointer data)
+{
+  script_identify (1);
+  expect_scan ("40 fe");
 
   assert_verify_error (fixture, FP_DEVICE_RETRY, FP_DEVICE_RETRY_GENERAL);
 }
@@ -379,6 +388,7 @@ main (int argc, char **argv)
   ADD ("verify/empty-identity", test_empty_identity);
   ADD ("verify/empty-sensor", test_empty_sensor);
   ADD ("verify/retry-center", test_retry_center);
+  ADD ("verify/retry-remove", test_retry_remove);
   ADD ("verify/retry-general", test_retry_general);
   ADD ("verify/stale-replies", test_stale_replies);
   ADD ("verify/stale-flood", test_stale_flood);

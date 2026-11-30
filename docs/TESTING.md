@@ -11,12 +11,11 @@ hard failure in the driver tests.
 | --- | --- | --- |
 | `elanmoc-legacy-proto` | 10 | Every frame, identity bounds and format, all 256 status values, every byte of INFO replies mutated to every value, every reply length |
 | `elanmoc-legacy-open` | 15 | READY retry and exhaustion, wrong firmware/dimensions, refused MODE, invalid COUNT, short replies, transport errors, empty packets, failed USB reset and claim, failed ABORT and failed release on close |
-| `elanmoc-legacy-verify` | 20 | Match, finger status while waiting and after the scan, short INFO, no match, other or foreign identity, empty identity, empty sensor, retries, stale replies and a stale flood, transport errors, cancellation (including a failed ABORT and cancel before scan), identify with and without the print in the gallery |
+| `elanmoc-legacy-verify` | 21 | Match, finger status while waiting and after the scan, short INFO, no match, other or foreign identity, empty identity, empty sensor, retries (center, lift and place again, general), stale replies and a stale flood, transport errors, cancellation (including a failed ABORT and cancel before scan), identify with and without the print in the gallery |
 | `elanmoc-legacy-enroll-delete` | 17 | Enrollment, enrollment without finger, username or date, full storage, refused commit, cancel, identity too long; delete success, print already absent and empty sensor (both succeed), unchanged count, foreign print, unknown print format; clear success, refused, prints remaining, transport error, failed initialization after clear |
 | `elanmoc-legacy-suspend` | 12 | Idle, during scan, between steps, failed ABORT, cancel while suspended, suspend after match, device lost on resume, failed initialization after resume, cancel and a second suspend during that initialization, no reset for the next verification, suspend during enrollment |
 | `elanmoc-legacy-migrate` | 5 | Record migration, re-run, foreign record, dry run, conflicting target |
-| `fpi-device` | 120 | Upstream core suite plus three tests for closing a suspended device |
-| `fpi-ssm`, `fpi-assembling` | upstream | Unchanged upstream suites |
+| `fpi-device`, `fpi-ssm`, `fpi-assembling` | upstream | Unchanged upstream suites |
 
 ### How the driver tests work
 
@@ -42,14 +41,12 @@ a warning the test does not explicitly expect fails it.
   open failure keeping the interface, clear refusal or remaining prints
   ignored). Three mutants first survived — print format, reset wait and the
   init flag — and each led to a new test. Protocol: 6 of 7 caught; the remaining
-  mutant was equivalent and its check became a compile-time assertion. Core: the
-  three new tests fail on unpatched upstream code.
+  mutant was equivalent and its check became a compile-time assertion.
 - **Sanitizers**: whole build with `-Db_sanitize=address,undefined`, all suites
   pass with leak detection on and no reports. A deliberate 37-byte leak is
   detected first, so a clean run means the detector works.
 - **Static analysis**: `gcc -fanalyzer` and the Clang static analyzer on the
-  driver, protocol module and `fp-device.c` with the project's compile flags:
-  no diagnostics.
+  driver and protocol module with the project's compile flags: no diagnostics.
 - **Format**: all new and changed files pass libfprint's
   `scripts/uncrustify.cfg` (uncrustify 0.83).
 - **Package**: `makepkg` build, `check()` (9 of 9 suites) and package for
@@ -122,9 +119,10 @@ After suspend with the lock screen waiting for a finger, authentication did not
 respond for about a minute; in another run it did not recover until the laptop
 was powered off. After a power cycle, three of three verifications matched.
 No USB log of the failure was captured. The code review that followed found the
-missing suspend support and the core close issue; the 0.2.0 hardware tests
-above then showed that the sensor also needs to be initialized again after
-resume.
+missing suspend support; the 0.2.0 hardware tests above then showed that the
+sensor also needs to be initialized again after resume. A libfprint core change
+to closing a suspended device was shipped from 0.2.0 to 0.2.2 but never shown
+to matter; libfprint documents that behaviour, and 0.2.3 removed the change.
 
 ### 0.1.x lifecycle
 

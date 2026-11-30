@@ -2795,107 +2795,6 @@ test_driver_identify_suspend_busy_error (void)
 }
 
 static void
-store_result (GObject *object, GAsyncResult *result, gpointer user_data)
-{
-  *(GAsyncResult **) user_data = g_object_ref (result);
-}
-
-static void
-suspend_idle_device (FpDevice *device)
-{
-  g_autoptr(GError) error = NULL;
-
-  fp_device_suspend_sync (device, NULL, &error);
-  g_assert_no_error (error);
-}
-
-static void
-test_driver_close_while_suspended (void)
-{
-  g_autoptr(FpAutoResetClass) dev_class = auto_reset_device_class ();
-  g_autoptr(FpAutoCloseDevice) device = g_object_new (FPI_TYPE_DEVICE_FAKE, NULL);
-  g_autoptr(GAsyncResult) result = NULL;
-  g_autoptr(GError) error = NULL;
-  FpiDeviceFake *fake_dev = FPI_DEVICE_FAKE (device);
-
-  g_assert_true (fp_device_open_sync (device, NULL, NULL));
-  suspend_idle_device (device);
-
-  fake_dev->last_called_function = NULL;
-  fp_device_close (device, NULL, store_result, &result);
-  while (g_main_context_iteration (NULL, FALSE))
-    continue;
-  g_assert_null (result);
-  g_assert_null (fake_dev->last_called_function);
-  g_assert_true (fp_device_is_open (device));
-
-  fp_device_resume_sync (device, NULL, &error);
-  g_assert_no_error (error);
-  while (!result)
-    g_main_context_iteration (NULL, TRUE);
-
-  g_assert (fake_dev->last_called_function == dev_class->close);
-  g_assert_true (fp_device_close_finish (device, result, &error));
-  g_assert_no_error (error);
-  g_assert_false (fp_device_is_open (device));
-}
-
-static void
-test_driver_close_while_suspended_cancelled (void)
-{
-  g_autoptr(FpAutoResetClass) dev_class = auto_reset_device_class ();
-  g_autoptr(FpAutoCloseDevice) device = g_object_new (FPI_TYPE_DEVICE_FAKE, NULL);
-  g_autoptr(GCancellable) cancellable = g_cancellable_new ();
-  g_autoptr(GAsyncResult) result = NULL;
-  g_autoptr(GError) error = NULL;
-  FpiDeviceFake *fake_dev = FPI_DEVICE_FAKE (device);
-
-  g_assert_true (fp_device_open_sync (device, NULL, NULL));
-  suspend_idle_device (device);
-
-  fake_dev->last_called_function = NULL;
-  fp_device_close (device, cancellable, store_result, &result);
-  while (g_main_context_iteration (NULL, FALSE))
-    continue;
-  g_assert_null (result);
-  g_cancellable_cancel (cancellable);
-
-  fp_device_resume_sync (device, NULL, &error);
-  g_assert_no_error (error);
-  while (!result)
-    g_main_context_iteration (NULL, TRUE);
-
-  g_assert_null (fake_dev->last_called_function);
-  g_assert_false (fp_device_close_finish (device, result, &error));
-  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
-  g_assert_true (fp_device_is_open (device));
-}
-
-static void
-test_driver_close_while_suspended_busy (void)
-{
-  g_autoptr(FpAutoResetClass) dev_class = auto_reset_device_class ();
-  g_autoptr(FpAutoCloseDevice) device = g_object_new (FPI_TYPE_DEVICE_FAKE, NULL);
-  g_autoptr(GAsyncResult) result = NULL;
-  g_autoptr(GError) error = NULL;
-
-  g_assert_true (fp_device_open_sync (device, NULL, NULL));
-  suspend_idle_device (device);
-
-  fp_device_close (device, NULL, store_result, &result);
-  g_assert_false (fp_device_close_sync (device, NULL, &error));
-  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
-  g_clear_error (&error);
-
-  fp_device_resume_sync (device, NULL, &error);
-  g_assert_no_error (error);
-  while (!result)
-    g_main_context_iteration (NULL, TRUE);
-  g_assert_true (fp_device_close_finish (device, result, &error));
-  g_assert_no_error (error);
-}
-
-static void
 test_driver_identify_suspend_while_idle (void)
 {
   g_autoptr(FpAutoResetClass) dev_class = auto_reset_device_class ();
@@ -4256,9 +4155,6 @@ main (int argc, char *argv[])
   g_test_add_func ("/driver/identify/suspend_succeeds", test_driver_identify_suspend_succeeds);
   g_test_add_func ("/driver/identify/suspend_busy_error", test_driver_identify_suspend_busy_error);
   g_test_add_func ("/driver/identify/suspend_while_idle", test_driver_identify_suspend_while_idle);
-  g_test_add_func ("/driver/close/while_suspended", test_driver_close_while_suspended);
-  g_test_add_func ("/driver/close/while_suspended_cancelled", test_driver_close_while_suspended_cancelled);
-  g_test_add_func ("/driver/close/while_suspended_busy", test_driver_close_while_suspended_busy);
 
   g_test_add_func ("/driver/identify/warmup_cooldown", test_driver_identify_warmup_cooldown);
 

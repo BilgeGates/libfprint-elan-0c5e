@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.3 — 2026-11-30
+
+- A scan the sensor reports as unusable (status `0xfb`) now asks to lift and place
+  the finger again instead of a generic retry.
+- Remove the libfprint core change to `fp_device_close()`. libfprint documents
+  that every operation on a suspended device fails with `BUSY`, including close,
+  and the change never fixed an observed failure: the failure after suspend was
+  the lost sensor state, fixed by re-initialization in 0.2.0. The bundled
+  `fp-device.c` is upstream again.
+- The suspend-during-enrollment test now expects `BUSY` for a close while
+  suspended and closes after resume.
+- Two patches against upstream libfprint instead of three. 80 driver tests.
+- Arch recipe revision 11.
+
 ## 0.2.2 — 2026-11-29
 
 Driver behaviour aligned with the other match-on-chip drivers in libfprint:
@@ -46,7 +60,8 @@ The sensor is now driven by a separate `elanmoc_legacy` driver; the upstream
 - Discard any reply left on the scan endpoint before each scan, so a result
   from an aborted scan is never taken as the answer to a new one.
 - libfprint core: closing a suspended device waits for resume instead of failing
-  with "busy", which previously left fprintd holding the device.
+  with "busy". Removed in 0.2.3: the behaviour is documented upstream and the
+  change did not fix an observed failure.
 - Add `elanmoc-legacy-migrate`, which moves fprintd records from the `elanmoc`
   to the `elanmoc_legacy` driver name. The Arch package runs it on upgrade.
 - Replace the earlier tests with 77 driver tests against a strict USB transcript

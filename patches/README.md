@@ -6,8 +6,8 @@ Apply in order with `git apply` at the root of a clean libfprint tree at commit
 
 | Patch | Change |
 | --- | --- |
-| `0001-fp-device-allow-closing-a-suspended-device.patch` | Core: defer `fp_device_close()` during suspend instead of returning `BUSY`; three tests. Independent of the driver. |
-| `0002-fpi-device-skip-wakeup-setup-for-emulated-usb-devices.patch` | Core: emulated GUsb devices have no sysfs, so skip wakeup setup for them. Needed by the driver tests. |
-| `0003-elanmoc_legacy-add-driver-for-elan-04f3-0c5e.patch` | The driver, its tests, the migration tool, and removal of 0c5e from the unsupported list. |
+| `0001-fpi-device-skip-wakeup-setup-for-emulated-usb-devices.patch` | Core: emulated GUsb devices have no sysfs, so skip wakeup setup for them. Needed by the transcript tests only. |
+| `0002-elanmoc_legacy-add-driver-for-elan-04f3-0c5e.patch` | The driver, its tests, the migration tool, and removal of 0c5e from the unsupported list. |
 
-None of them has been submitted upstream yet.
+The driver alone, without the out-of-tree tests and the migration tool, is
+proposed upstream as a merge request.

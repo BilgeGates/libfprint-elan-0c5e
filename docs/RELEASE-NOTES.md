@@ -1,3 +1,13 @@
+# 0.2.3
+
+Released 2026-11-30. The bundled libfprint core is upstream code again: the
+change that let a suspended device be closed is removed. libfprint documents
+that a suspended device rejects every operation, including close, with `BUSY`,
+and the change never fixed an observed failure; the failure after suspend was
+the lost sensor state, fixed in 0.2.0. A scan the sensor reports as unusable
+now asks to lift and place the finger again. Arch recipe revision
+1:1.94.100-11.
+
 # 0.2.2
 
 Released 2026-11-29. Enrolling a finger again now works after the sensor
@@ -23,7 +33,8 @@ Before this release a lock screen that was waiting for a finger could stop
 responding after sleep until the sensor was power-cycled. The driver had no
 suspend support, libfprint refused to close a suspended device, and the sensor
 stops reporting a finger after sleep until it is initialized again. All three
-are fixed. The driver also discards any reply an aborted scan may have left
+are fixed. (0.2.3 note: the close behaviour is documented upstream and was not
+shown to cause the failure; the core change is removed in 0.2.3.) The driver also discards any reply an aborted scan may have left
 before starting the next one; see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 The driver now supports clearing the sensor storage. fprintd therefore deletes

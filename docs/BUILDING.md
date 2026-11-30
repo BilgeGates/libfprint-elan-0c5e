@@ -35,7 +35,7 @@ regenerate it, update `sha256sums` in PKGBUILD and run
 
 ## Patches
 
-`patches/` holds the same change as three patches against the upstream commit
+`patches/` holds the same change as two patches against the upstream commit
 in NOTICE.md; see [patches/README.md](../patches/README.md).
 
 ## Release exports

@@ -1,5 +1,11 @@
 # Local source security audit — 2026-11-28 (0.2.0)
 
+> **Correction, 2026-11-30.** The row "Close refused while suspended" below
+> describes documented libfprint behaviour, not a defect: `fp_device_suspend()`
+> states that every operation on a suspended device, including close, fails
+> with `BUSY`. That this kept fprintd holding the device was inferred from the
+> code and never observed. 0.2.3 removes the core change.
+
 Scope: the `elanmoc_legacy` driver and protocol module, the two core patches,
 the migration tool and the test harness. The audit was done by the project on
 synthetic USB data only. It is not an independent assessment or certification,

@@ -13,7 +13,6 @@ Paths are relative to the bundled `libfprint/` tree. The same changes are in
 | `libfprint/drivers/elanmoc_legacy/elanmoc_legacy_storage.c` | Enroll, delete and clear storage |
 | `libfprint/drivers/elanmoc_legacy/elanmoc_legacy_private.h` | Device structure and functions shared by these files |
 | `libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.{c,h}` | Command frames, identity frames, `FP1-` identity validation, reply parsers |
-| `libfprint/fp-device.c`, `fp-device-private.h` | Deferred close while suspended |
 | `libfprint/fpi-device.c` | Skip sysfs wakeup setup for emulated USB devices |
 | `libfprint/fprint-list-udev-hwdb.c` | Remove 0c5e from the unsupported-device list |
 | `meson.build`, `libfprint/meson.build` | Register the driver |
@@ -22,7 +21,6 @@ Paths are relative to the bundled `libfprint/` tree. The same changes are in
 | `tests/elanmoc_legacy/harness.{c,h}` | Test fixtures and helpers |
 | `tests/fuzz/fuzz-proto.c`, `tools/fuzz.sh` | libFuzzer target for the protocol parsers |
 | `tests/elanmoc_legacy/test-*.c` | Protocol, open, verify, enroll/delete, suspend and migration tests |
-| `tests/test-fpi-device.c` | Three core tests for closing a suspended device |
 
 ## Driver structure
 

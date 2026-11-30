@@ -385,15 +385,18 @@ test_during_enroll (Fixture *fixture, gconstpointer data)
   g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
   finish_suspend (&run, FALSE);
 
+  g_clear_error (&error);
   fp_device_close (fixture->device, NULL, store_result, &closed);
-  run_pending ();
-  g_assert_null (closed);
+  g_assert_false (fp_device_close_finish (fixture->device, wait_result (&closed), &error));
+  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
   g_assert_true (fp_device_is_open (fixture->device));
+  g_clear_error (&error);
+  g_clear_object (&closed);
 
+  resume (fixture->device);
   expect_out ("40 ff 02");
   expect_release ();
-  resume (fixture->device);
-  g_clear_error (&error);
+  fp_device_close (fixture->device, NULL, store_result, &closed);
   g_assert_true (fp_device_close_finish (fixture->device, wait_result (&closed), &error));
   g_assert_no_error (error);
   g_assert_false (fp_device_is_open (fixture->device));

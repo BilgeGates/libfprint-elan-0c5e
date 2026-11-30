@@ -228,6 +228,10 @@ test_parse_scan (void)
         {
           g_assert_cmpint (result, ==, ELAN_LEGACY_SCAN_NO_MATCH);
         }
+      else if (status == 0xfb)
+        {
+          g_assert_cmpint (result, ==, ELAN_LEGACY_SCAN_RETRY_REMOVE);
+        }
       else if (status >= 0x41 && status <= 0x44)
         {
           g_assert_cmpint (result, ==, ELAN_LEGACY_SCAN_RETRY_CENTER);

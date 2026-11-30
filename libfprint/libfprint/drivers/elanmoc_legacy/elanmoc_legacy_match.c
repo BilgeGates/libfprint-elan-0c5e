@@ -98,6 +98,10 @@ identify_scan_cb (FpiDeviceElanmocLegacy *self, const guint8 *reply, gsize len, 
       report_match (self, NULL, fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER));
       break;
 
+    case ELAN_LEGACY_SCAN_RETRY_REMOVE:
+      report_match (self, NULL, fpi_device_retry_new (FP_DEVICE_RETRY_REMOVE_FINGER));
+      break;
+
     case ELAN_LEGACY_SCAN_RETRY:
       report_match (self, NULL, fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL));
       break;

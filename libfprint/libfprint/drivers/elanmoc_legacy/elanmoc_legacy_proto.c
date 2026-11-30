@@ -25,6 +25,7 @@
 
 #define REPLY_OK 0x40
 #define STATUS_READY 0x03
+#define STATUS_DIRTY 0xfb
 #define STATUS_NO_MATCH 0xfd
 #define STATUS_NOT_FOUND 0xfe
 #define STATUS_TOO_HIGH 0x41
@@ -289,6 +290,10 @@ elan_legacy_parse_scan (const guint8         *reply,
   else if (reply[1] == STATUS_NO_MATCH)
     {
       *result = ELAN_LEGACY_SCAN_NO_MATCH;
+    }
+  else if (reply[1] == STATUS_DIRTY)
+    {
+      *result = ELAN_LEGACY_SCAN_RETRY_REMOVE;
     }
   else if (reply[1] >= STATUS_TOO_HIGH && reply[1] <= STATUS_TOO_RIGHT)
     {

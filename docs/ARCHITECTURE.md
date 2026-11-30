@@ -23,7 +23,6 @@ matching algorithm, fprintd and the desktop are unchanged.
 | --- | --- |
 | `drivers/elanmoc_legacy/elanmoc_legacy_proto.c` | Builds command frames and validates replies. No I/O, no state. |
 | `drivers/elanmoc_legacy/elanmoc_legacy*.c` | The `FpDevice` subclass, split into device and lifecycle, USB, matching, and storage. |
-| `fp-device.c` (core patch) | Lets a device be closed while the system is suspended. |
 | `fpi-device.c` (core patch) | Skips sysfs wakeup setup for emulated USB devices, used by the tests. |
 | `tools/elanmoc-legacy-migrate.c` | Moves fprintd records from the `elanmoc` to the `elanmoc_legacy` driver name. |
 
@@ -123,14 +122,12 @@ after it wakes.
 - **Enroll, delete or clear**: suspend returns `NOT_SUPPORTED`. libfprint then
   cancels the operation, and the device stays usable after resume.
 
-### Core fix
+### Close while suspended
 
-`fp_device_close()` returned `BUSY` while the device was suspended. When
-suspend fails for a running operation, fprintd releases the device during
-sleep; that close failed and fprintd kept the device claimed, so later
-authentication could not start. With the patch, a close requested during
-suspend is stored and runs after resume. A second close still fails with
-`BUSY`, and a cancelled close completes as cancelled.
+libfprint rejects every operation on a suspended device with `BUSY`, including
+`fp_device_close()`; this is documented for `fp_device_suspend()`. The driver
+does not change that. A close after resume sends ABORT and releases the
+interface as usual.
 
 ## Stale replies
 

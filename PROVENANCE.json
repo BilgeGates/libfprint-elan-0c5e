@@ -1,6 +1,6 @@
 {
   "project": "libfprint-elan-0c5e",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "target": {
     "model": "HP ProBook 450 G8",
     "usb_id": "04f3:0c5e",
@@ -13,19 +13,16 @@
     "commit": "6f9479c3d55f847c1b3769f28ceb99227f9858cf",
     "version": "1.94.100"
   },
-  "source_policy": "Separate elanmoc_legacy driver; upstream elanmoc unmodified. Core patches: deferred close while suspended, no sysfs wakeup setup for emulated USB devices. Sensor re-initialized after resume and after clear storage.",
+  "source_policy": "Separate elanmoc_legacy driver; upstream elanmoc unmodified. One core patch, used by the tests only: no sysfs wakeup setup for emulated USB devices. Sensor re-initialized after resume and after clear storage.",
   "artifacts": {
-    "patches/0001-fp-device-allow-closing-a-suspended-device.patch": {
-      "sha256": "45263b4081448c71e8d0e5dfc0d1a574c6ec4ffb26ee629725c00e553a5852d1"
-    },
-    "patches/0002-fpi-device-skip-wakeup-setup-for-emulated-usb-devices.patch": {
+    "patches/0001-fpi-device-skip-wakeup-setup-for-emulated-usb-devices.patch": {
       "sha256": "052058cddaa8838fe37795b0ce1fa3756ae2fdd08b53c6b573e5738c9288aca3"
     },
-    "patches/0003-elanmoc_legacy-add-driver-for-elan-04f3-0c5e.patch": {
-      "sha256": "13676388924744ec51d9f05c8230cad88ecb8d6e46b42ecdab95b9d3a1dcf5e8"
+    "patches/0002-elanmoc_legacy-add-driver-for-elan-04f3-0c5e.patch": {
+      "sha256": "900e1e65b314a1e309707ea00e33d5fcb87d7f4b5a96a0ee2db7a6d3039fa1cc"
     },
     "libfprint-elan-source.tar.gz": {
-      "sha256": "18b8243880f8bc3f6068afa73781c45bb99f655c3dd4e6db17871a39439948c9"
+      "sha256": "776a7b93491d56aa433dec144073728b7a6b5de8d45b4f46ddd597eb6cfba5c1"
     }
   },
   "later_user_reports": [
@@ -37,8 +34,7 @@
     "independent": false,
     "physical_sensor_used": false,
     "report": "docs/SECURITY-AUDIT.md",
-    "driver_tests": 79,
-    "core_tests_added": 3,
+    "driver_tests": 80,
     "sanitizers": "address,undefined,leak",
     "static_analysis": [
       "gcc -fanalyzer",
@@ -52,7 +48,7 @@
     "fprintd": "1.94.5-2"
   },
   "arch_package": {
-    "version": "1:1.94.100-10",
+    "version": "1:1.94.100-11",
     "prebuilt_binary_distributed": false,
     "migrates_records_from": "elanmoc",
     "hardware_feedback": "0.2.0 tested on the target 2026-11-28: migration, suspend with a waiting verification, fprintd delete, clear and enrollment; see docs/TESTING.md."

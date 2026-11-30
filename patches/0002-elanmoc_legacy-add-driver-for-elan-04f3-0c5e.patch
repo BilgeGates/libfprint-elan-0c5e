@@ -373,10 +373,10 @@ index 0000000..42d4596
 +                      DEVICE_ELANMOC_LEGACY, FpDevice)
 diff --git a/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_match.c b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_match.c
 new file mode 100644
-index 0000000..22e678d
+index 0000000..6178623
 --- /dev/null
 +++ b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_match.c
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,218 @@
 +/*
 + * ELAN 04f3:0c5e driver: verify and identify
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -475,6 +475,10 @@ index 0000000..22e678d
 +
 +    case ELAN_LEGACY_SCAN_RETRY_CENTER:
 +      report_match (self, NULL, fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER));
++      break;
++
++    case ELAN_LEGACY_SCAN_RETRY_REMOVE:
++      report_match (self, NULL, fpi_device_retry_new (FP_DEVICE_RETRY_REMOVE_FINGER));
 +      break;
 +
 +    case ELAN_LEGACY_SCAN_RETRY:
@@ -704,10 +708,10 @@ index 0000000..4b7f515
 +void     elanmoc_legacy_clear_storage (FpDevice *device);
 diff --git a/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.c b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.c
 new file mode 100644
-index 0000000..ed5b5f5
+index 0000000..697ac78
 --- /dev/null
 +++ b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.c
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,384 @@
 +/*
 + * ELAN 04f3:0c5e (firmware 0x3014) match-on-chip protocol
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -735,6 +739,7 @@ index 0000000..ed5b5f5
 +
 +#define REPLY_OK 0x40
 +#define STATUS_READY 0x03
++#define STATUS_DIRTY 0xfb
 +#define STATUS_NO_MATCH 0xfd
 +#define STATUS_NOT_FOUND 0xfe
 +#define STATUS_TOO_HIGH 0x41
@@ -1000,6 +1005,10 @@ index 0000000..ed5b5f5
 +    {
 +      *result = ELAN_LEGACY_SCAN_NO_MATCH;
 +    }
++  else if (reply[1] == STATUS_DIRTY)
++    {
++      *result = ELAN_LEGACY_SCAN_RETRY_REMOVE;
++    }
 +  else if (reply[1] >= STATUS_TOO_HIGH && reply[1] <= STATUS_TOO_RIGHT)
 +    {
 +      *result = ELAN_LEGACY_SCAN_RETRY_CENTER;
@@ -1089,10 +1098,10 @@ index 0000000..ed5b5f5
 +}
 diff --git a/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.h b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.h
 new file mode 100644
-index 0000000..3aac21b
+index 0000000..4b7c9e4
 --- /dev/null
 +++ b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.h
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,118 @@
 +/*
 + * ELAN 04f3:0c5e (firmware 0x3014) match-on-chip protocol
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -1154,6 +1163,7 @@ index 0000000..3aac21b
 +  ELAN_LEGACY_SCAN_MATCH,
 +  ELAN_LEGACY_SCAN_NO_MATCH,
 +  ELAN_LEGACY_SCAN_RETRY_CENTER,
++  ELAN_LEGACY_SCAN_RETRY_REMOVE,
 +  ELAN_LEGACY_SCAN_RETRY,
 +} ElanLegacyScanResult;
 +
@@ -3146,10 +3156,10 @@ index 0000000..3299467
 +}
 diff --git a/tests/elanmoc_legacy/test-proto.c b/tests/elanmoc_legacy/test-proto.c
 new file mode 100644
-index 0000000..e19b5a5
+index 0000000..c978a50
 --- /dev/null
 +++ b/tests/elanmoc_legacy/test-proto.c
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,419 @@
 +/*
 + * Tests for the ELAN 04f3:0c5e protocol helpers
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -3380,6 +3390,10 @@ index 0000000..e19b5a5
 +        {
 +          g_assert_cmpint (result, ==, ELAN_LEGACY_SCAN_NO_MATCH);
 +        }
++      else if (status == 0xfb)
++        {
++          g_assert_cmpint (result, ==, ELAN_LEGACY_SCAN_RETRY_REMOVE);
++        }
 +      else if (status >= 0x41 && status <= 0x44)
 +        {
 +          g_assert_cmpint (result, ==, ELAN_LEGACY_SCAN_RETRY_CENTER);
@@ -3567,10 +3581,10 @@ index 0000000..e19b5a5
 +}
 diff --git a/tests/elanmoc_legacy/test-suspend.c b/tests/elanmoc_legacy/test-suspend.c
 new file mode 100644
-index 0000000..5eb4e68
+index 0000000..aeab52b
 --- /dev/null
 +++ b/tests/elanmoc_legacy/test-suspend.c
-@@ -0,0 +1,449 @@
+@@ -0,0 +1,452 @@
 +/*
 + * ELAN 04f3:0c5e driver tests: system suspend and resume
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -3958,15 +3972,18 @@ index 0000000..5eb4e68
 +  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
 +  finish_suspend (&run, FALSE);
 +
++  g_clear_error (&error);
 +  fp_device_close (fixture->device, NULL, store_result, &closed);
-+  run_pending ();
-+  g_assert_null (closed);
++  g_assert_false (fp_device_close_finish (fixture->device, wait_result (&closed), &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
 +  g_assert_true (fp_device_is_open (fixture->device));
++  g_clear_error (&error);
++  g_clear_object (&closed);
 +
++  resume (fixture->device);
 +  expect_out ("40 ff 02");
 +  expect_release ();
-+  resume (fixture->device);
-+  g_clear_error (&error);
++  fp_device_close (fixture->device, NULL, store_result, &closed);
 +  g_assert_true (fp_device_close_finish (fixture->device, wait_result (&closed), &error));
 +  g_assert_no_error (error);
 +  g_assert_false (fp_device_is_open (fixture->device));
@@ -4022,10 +4039,10 @@ index 0000000..5eb4e68
 +}
 diff --git a/tests/elanmoc_legacy/test-verify.c b/tests/elanmoc_legacy/test-verify.c
 new file mode 100644
-index 0000000..200eb6f
+index 0000000..229c30d
 --- /dev/null
 +++ b/tests/elanmoc_legacy/test-verify.c
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,405 @@
 +/*
 + * ELAN 04f3:0c5e driver tests: verification and identification
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -4194,10 +4211,19 @@ index 0000000..200eb6f
 +}
 +
 +static void
-+test_retry_general (Fixture *fixture, gconstpointer data)
++test_retry_remove (Fixture *fixture, gconstpointer data)
 +{
 +  script_identify (1);
 +  expect_scan ("40 fb");
++
++  assert_verify_error (fixture, FP_DEVICE_RETRY, FP_DEVICE_RETRY_REMOVE_FINGER);
++}
++
++static void
++test_retry_general (Fixture *fixture, gconstpointer data)
++{
++  script_identify (1);
++  expect_scan ("40 fe");
 +
 +  assert_verify_error (fixture, FP_DEVICE_RETRY, FP_DEVICE_RETRY_GENERAL);
 +}
@@ -4407,6 +4433,7 @@ index 0000000..200eb6f
 +  ADD ("verify/empty-identity", test_empty_identity);
 +  ADD ("verify/empty-sensor", test_empty_sensor);
 +  ADD ("verify/retry-center", test_retry_center);
++  ADD ("verify/retry-remove", test_retry_remove);
 +  ADD ("verify/retry-general", test_retry_general);
 +  ADD ("verify/stale-replies", test_stale_replies);
 +  ADD ("verify/stale-flood", test_stale_flood);
