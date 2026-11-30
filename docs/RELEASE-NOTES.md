@@ -1,3 +1,9 @@
+# 0.2.4
+
+Released 2026-11-30. Test-only release: the check of the wait after the USB
+reset no longer fails at random under the sanitizers. The driver is unchanged
+from 0.2.3. Arch recipe revision 1:1.94.100-12.
+
 # 0.2.3
 
 Released 2026-11-30. The bundled libfprint core is upstream code again: the

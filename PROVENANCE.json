@@ -1,6 +1,6 @@
 {
   "project": "libfprint-elan-0c5e",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "target": {
     "model": "HP ProBook 450 G8",
     "usb_id": "04f3:0c5e",
@@ -19,10 +19,10 @@
       "sha256": "052058cddaa8838fe37795b0ce1fa3756ae2fdd08b53c6b573e5738c9288aca3"
     },
     "patches/0002-elanmoc_legacy-add-driver-for-elan-04f3-0c5e.patch": {
-      "sha256": "900e1e65b314a1e309707ea00e33d5fcb87d7f4b5a96a0ee2db7a6d3039fa1cc"
+      "sha256": "12230b5d49b7612dd1e95e92a986e456f128ba961f877e7603d507872efc1a4c"
     },
     "libfprint-elan-source.tar.gz": {
-      "sha256": "776a7b93491d56aa433dec144073728b7a6b5de8d45b4f46ddd597eb6cfba5c1"
+      "sha256": "a5835a3e1f81903e80b3c3b35d28f97c859fddd07e3daec88567fb43ea3933dc"
     }
   },
   "later_user_reports": [
@@ -48,7 +48,7 @@
     "fprintd": "1.94.5-2"
   },
   "arch_package": {
-    "version": "1:1.94.100-11",
+    "version": "1:1.94.100-12",
     "prebuilt_binary_distributed": false,
     "migrates_records_from": "elanmoc",
     "hardware_feedback": "0.2.0 tested on the target 2026-11-28: migration, suspend with a waiting verification, fprintd delete, clear and enrollment; see docs/TESTING.md."

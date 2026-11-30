@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.4 — 2026-11-30
+
+- The test of the 2 s wait after the USB reset allows 50 ms of main loop
+  latency. libfprint starts timeouts from the iteration time, so under the
+  sanitizers the measured wait could be 2 ms short and the test failed at
+  random. No driver change.
+- Arch recipe revision 12.
+
 ## 0.2.3 — 2026-11-30
 
 - A scan the sensor reports as unusable (status `0xfb`) now asks to lift and place

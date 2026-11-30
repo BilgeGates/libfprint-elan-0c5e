@@ -48,6 +48,8 @@ typedef struct
 static GArray *script;
 static guint next_step;
 
+#define RESET_DELAY_SLACK_MS 50
+
 static gint64 reset_time;
 static gchar *identity;
 static GTask *held_task;
@@ -398,12 +400,14 @@ control_step (GUsbDevice *usb, StepKind kind, gint iface, GError **error)
              next_step, step_name (step->kind), step_name (kind));
   g_assert_cmpint (iface, ==, 0);
 
-  /* The firmware must get its recovery time between reset and claim. */
+  /* The firmware must get its recovery time between reset and claim. libfprint
+   * starts the timeout from the main loop iteration time, which can precede the
+   * reset by a few milliseconds. */
   if (kind == STEP_RESET)
     reset_time = g_get_monotonic_time ();
   else if (kind == STEP_CLAIM)
     g_assert_cmpint (g_get_monotonic_time () - reset_time, >=,
-                     (ELAN_LEGACY_RESET_DELAY_MS - 1) * G_TIME_SPAN_MILLISECOND);
+                     (ELAN_LEGACY_RESET_DELAY_MS - RESET_DELAY_SLACK_MS) * G_TIME_SPAN_MILLISECOND);
 
   queue_hook (step);
   if (step->error)
