@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The driver is two source files, `elanmoc_legacy.c` and `elanmoc_legacy_proto.c`,
+  and its `verify` and `probe` functions are gone: libfprint runs verify through
+  `identify` and has the same default probe. The commands sent to the sensor are
+  unchanged. This is the version proposed upstream.
 - Measured on hardware: a suspend while the device is open but idle does not
   stop the sensor from reporting a finger (3 of 3), so nothing is done there.
 - Documentation checked against the code: removed a stale sentence about the

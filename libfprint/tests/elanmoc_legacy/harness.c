@@ -84,15 +84,24 @@ initialized (GObject *object, GAsyncResult *result, gpointer slot)
   store_result (object, result, slot);
 }
 
+/* The default probe runs in the shared library, next to the static copy used here. */
+static void
+probe (FpDevice *device)
+{
+  fpi_device_probe_complete (device, NULL, NULL, NULL);
+}
+
 void
 fixture_setup (Fixture *fixture, gconstpointer data)
 {
+  g_autoptr(GTypeClass) type_class = g_type_class_ref (fpi_device_elanmoc_legacy_get_type ());
   g_autoptr(GError) error = NULL;
   g_autoptr(JsonParser) parser = json_parser_new ();
   g_autoptr(GPtrArray) devices = NULL;
   g_autoptr(GAsyncResult) result = NULL;
 
   g_setenv ("FP_DEVICE_EMULATION", "1", TRUE);
+  FP_DEVICE_CLASS (type_class)->probe = probe;
 
   fixture->usb_context = g_object_new (G_USB_TYPE_CONTEXT, NULL);
   g_assert_true (json_parser_load_from_data (parser,

@@ -7,11 +7,7 @@ Paths are relative to the bundled `libfprint/` tree. The same changes are in
 
 | File | Responsibility |
 | --- | --- |
-| `libfprint/drivers/elanmoc_legacy/elanmoc_legacy.{c,h}` | Device type, initialization, open, close, cancel, suspend and resume |
-| `libfprint/drivers/elanmoc_legacy/elanmoc_legacy_usb.c` | USB exchanges, draining, starting and aborting scans |
-| `libfprint/drivers/elanmoc_legacy/elanmoc_legacy_match.c` | Verify and identify |
-| `libfprint/drivers/elanmoc_legacy/elanmoc_legacy_storage.c` | Enroll, delete and clear storage |
-| `libfprint/drivers/elanmoc_legacy/elanmoc_legacy_private.h` | Device structure and functions shared by these files |
+| `libfprint/drivers/elanmoc_legacy/elanmoc_legacy.{c,h}` | Device type, USB exchanges, initialization, identify, enroll, delete, clear storage, cancel, suspend and resume |
 | `libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.{c,h}` | Command frames, identity frames, `FP1-` identity validation, reply parsers |
 | `libfprint/fpi-device.c` | Skip sysfs wakeup setup for emulated USB devices |
 | `libfprint/fprint-list-udev-hwdb.c` | Remove 0c5e from the unsupported-device list |
@@ -28,12 +24,13 @@ Paths are relative to the bundled `libfprint/` tree. The same changes are in
   resume and after clear it runs as a child state
   machine through `legacy_start_init()`. Every state handler records its machine in `task_ssm`, so
   replies always reach the machine that is running.
-- `exchange_full()` in `elanmoc_legacy_usb.c` is the only place that submits
-  USB transfers. It selects endpoint, timeout and cancellable from the exchange
+- `exchange_full()` starts every USB exchange. It selects endpoint, timeout and cancellable from the exchange
   kind and retries a zero-length reply up to three times.
 - `legacy_exchange_checked()` handles every reply that needs only a parser: on
   success the state machine advances, otherwise it fails with the parser's
   error.
+- Only `identify` is implemented. `fp_device_verify()` runs it with the one
+  enrolled print when a driver has no `verify`.
 - `legacy_task_done()` completes every action and then any suspend that was
   waiting for it.
 - `legacy_print_set_identity()` builds every print the driver returns, from

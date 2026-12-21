@@ -18,9 +18,6 @@ elanmoc_legacy_test_sources = [
     'harness.c',
     'transcript.c',
     elanmoc_legacy_dir / 'elanmoc_legacy.c',
-    elanmoc_legacy_dir / 'elanmoc_legacy_match.c',
-    elanmoc_legacy_dir / 'elanmoc_legacy_storage.c',
-    elanmoc_legacy_dir / 'elanmoc_legacy_usb.c',
     elanmoc_legacy_dir / 'elanmoc_legacy_proto.c',
 ]
 

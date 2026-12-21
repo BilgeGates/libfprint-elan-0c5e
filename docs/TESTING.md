@@ -62,6 +62,21 @@ free of all defects.
 
 ## Hardware results
 
+### Unreleased (2026-12-21)
+
+The driver with only `identify`, through the libfprint API on the same laptop:
+
+| Test | Result |
+| --- | --- |
+| Verification | 3 of 3 matched |
+| Identification | 2 of 2 matched |
+| Verification with a finger that is not enrolled | Rejected |
+| Verification waiting across suspend | Matched after resume, with the full 2 s wait after the reset |
+
+Three more suspend rounds do not count: in one the test script blocked the main
+loop, which cut the wait short (it matched), and in two the finger was read before
+the laptop slept.
+
 ### 0.2.0 (2026-11-28)
 
 HP ProBook 450 G8, Arch Linux, kernel 7.3.4, fprintd 1.94.5, sleep mode s2idle.
