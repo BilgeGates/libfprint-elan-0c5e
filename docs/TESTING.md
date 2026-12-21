@@ -1,6 +1,6 @@
 # Verification record
 
-## Automated checks (0.2.0)
+## Automated checks
 
 `./tools/test.sh` builds the library with only `elanmoc_legacy` and runs every
 unit test. `./tools/test.sh --sanitize` runs the same tests with ASan, UBSan and
@@ -23,9 +23,13 @@ The tests run the real driver through the public libfprint API on an emulated
 GUsb device. The harness replaces `g_usb_device_bulk_transfer_async` and checks
 every transfer against a scripted transcript: direction, endpoint, exact bytes,
 timeout and whether it is cancellable. USB reset, interface claim and release
-are scripted steps too, and the 2 s wait between reset and claim is measured.
-An unexpected transfer, a missing one or a leftover step fails the test. All tests run with `G_DEBUG=fatal-warnings`;
-a warning the test does not explicitly expect fails it.
+are scripted steps too, and the wait between reset and claim must be at least
+2 s minus 50 ms of main loop latency. An unexpected transfer, a
+missing one or a leftover step fails the test. All tests run with
+`G_DEBUG=fatal-warnings`; a warning the test does not explicitly expect fails
+it.
+
+80 driver test cases in total.
 
 ### Evidence that the tests catch errors
 
@@ -45,12 +49,13 @@ a warning the test does not explicitly expect fails it.
 - **Sanitizers**: whole build with `-Db_sanitize=address,undefined`, all suites
   pass with leak detection on and no reports. A deliberate 37-byte leak is
   detected first, so a clean run means the detector works.
-- **Static analysis**: `gcc -fanalyzer` and the Clang static analyzer on the
-  driver and protocol module with the project's compile flags: no diagnostics.
+- **Static analysis**: `gcc -fanalyzer` and the Clang static analyzer on every
+  driver source file with the project's compile flags: no diagnostics.
 - **Format**: all new and changed files pass libfprint's
   `scripts/uncrustify.cfg` (uncrustify 0.83).
-- **Package**: `makepkg` build, `check()` (9 of 9 suites) and package for
-  recipe revision 8; this package was used for the hardware tests below.
+- **Package**: for 0.2.0, `makepkg` build, `check()` (9 of 9 suites) and
+  package for recipe revision 8; that package was used for the 0.2.0 hardware
+  tests below.
 
 These checks cover what the tests execute. They do not prove that the driver is
 free of all defects.
@@ -64,7 +69,7 @@ HP ProBook 450 G8, Arch Linux, kernel 7.3.4, fprintd 1.94.5, sleep mode s2idle.
 | Test | Result |
 | --- | --- |
 | Upgrade from revision 7: record migration, then verification without new enrollment | Passed |
-| Suspend with the device idle, then verification | Passed |
+| Suspend with no client using the sensor (fprintd had closed it), then verification | Passed |
 | Verification waiting across suspend (lock screen case), first build without re-initialization | Failed 3 of 3: the sensor answered COUNT and MODE but never reported the finger |
 | Same, with re-initialization on resume | Passed 6 of 6 in two runs of three rounds |
 | Normal verification after each resume | 5 of 6 matched; the one rejection was followed by matches of the same finger |
@@ -108,10 +113,29 @@ fingers and another person 0/30.
 Suspend with a waiting verification, 0.2.2: 3/3, and 3/3 control
 verifications after resume.
 
-No other finger was accepted in 29 attempts. That is too few to estimate a
-false-accept rate. Rotated, partial and wet touches are mostly rejected by
+No other finger or person was accepted: 0 of 29 attempts with the first
+enrollment, 0 of 30 with the second. That is too few to estimate a false-accept
+rate. Rotated, partial and wet touches are mostly rejected by
 the 79×79 sensor; varying the placement during the nine enrollment stages
 should help.
+
+### Single touches (0.2.2 package, 2026-11-29)
+
+Ten `fprintd-verify` runs, one touch each with the enrolled finger, sensor not
+cleaned beforehand: 6 matched and 4 ended with status `fd` (no match). In two
+runs the sensor first returned `fb` (unusable image) five and six times before
+its final answer. Every touch was detected; none timed out.
+
+### Open device across suspend, quick reopen (2026-12-21)
+
+Driver without any action for an idle suspend, one touch per scan. The question
+is whether the sensor reports the finger at all.
+
+| Test | Finger reported |
+| --- | --- |
+| Suspend with the device open and idle, then verification | 3 of 3 |
+| Device reopened at once after closing | 5 of 5 |
+| Device reopened after 3 s | 5 of 5 (one no-match) |
 
 ### Fault seen with 0.1.2 (2026-11-28)
 
@@ -147,8 +171,9 @@ unlock after a reboot and password login. See [LOGIN.md](LOGIN.md).
 ## Not established
 
 Other laptops and firmware, distributions other than Arch, clean-chroot package
-builds and an independent security review. Upstream replay tests that need
-introspection and umockdev are not counted.
+builds and an independent security review. The umockdev replay test recorded
+on the sensor belongs to the upstream merge request and is not part of this
+repository's test runs.
 
 The packaged library contains the build directory path of upstream libfprint's
 test emulation helper (`FPI_EMULATION_HELPER_BUILDDIR`), which makepkg reports

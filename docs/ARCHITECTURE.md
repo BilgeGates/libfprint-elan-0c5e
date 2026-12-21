@@ -59,7 +59,7 @@ when a user removes a finger, to remove stale sensor prints it finds during the
 duplicate check before an enrollment, and to clear the sensor before the first
 enrollment on a system with no stored prints. Up to 0.1.x the feature was
 missing, so fprintd only deleted its own files and left the templates on the
-sensor. Synaptics sensors use the same model: no list, but delete and clear.
+sensor.
 
 ## Initialization
 
@@ -77,26 +77,21 @@ driver restores a known state the same way an open does.
 ## State machines
 
 While a scan waits for a finger the driver reports the finger status
-"needed", and "present" once the sensor has answered, like other drivers.
-
-While a scan waits, the finger status is "needed"; once the sensor answers it
-is "present".
+"needed", and "present" once the sensor has answered.
 
 All USB traffic goes through one exchange helper, which sends a frame and reads
 a reply from the command endpoint (5 s timeout), the scan endpoint (no timeout,
 cancellable) or the scan endpoint with a 20 ms drain timeout.
 
 - **Open**: initialization.
-- **Verify / identify**: initialization (only after resume), COUNT (no prints
+- **Verify / identify**: initialization (only after a resume during the scan), COUNT (no prints
   → no match), MODE, drain stale scan replies, IDENTIFY scan, INFO for the
   matched slot, identity comparison.
-- **Enroll**: COUNT (10 prints → storage full), drain, nine accepted scan
-  stages, COMMIT of the identity.
-- **Delete**: identity check before any traffic, COUNT, DELETE, COUNT again;
-  the count must fall by exactly one. A print the sensor does not hold counts
-  as deleted, as in the synaptics and goodixmoc drivers. A print the sensor does not hold (empty
-  sensor, or DELETE answers `40 fe`) counts as deleted, as in the synaptics
-  and goodixmoc drivers.
+- **Enroll**: COUNT (10 prints → storage full), drain, nine accepted scan stages, COMMIT of the identity.
+- **Delete**: identity check before any traffic, COUNT, DELETE, COUNT again; the count must fall by exactly one. A
+  print the sensor does not hold (empty sensor, or DELETE answers `40 fe`)
+  counts as deleted: the print is already gone, and fprintd refuses to enroll
+  a finger again while deleting its old print fails.
 - **Clear**: CLEAR, initialization, then the COUNT read by it must be 0.
 - **Close**: ABORT, release the interface.
 
@@ -108,10 +103,12 @@ fails, the failure is logged and the operation still completes as cancelled.
 
 ## Suspend and resume
 
-libfprint calls the driver's `suspend` before the system sleeps and `resume`
-after it wakes.
+libfprint calls the driver's `suspend` before the system sleeps only while an
+enrollment, verification or identification runs; it waits for a delete or clear
+to finish, and completes suspend itself for an idle device.
 
-- **Idle device**: nothing to do.
+- **Idle device**: the driver is not called and does nothing. On hardware the
+  sensor still reported the finger after such a suspend (3 of 3).
 - **Verify or identify waiting for a finger**: the scan is cancelled and ABORT
   is sent; then suspend completes. If suspend arrives between two steps, the
   driver stops before the next scan. On resume the sensor is initialized again
@@ -119,8 +116,8 @@ after it wakes.
   screen, gets a result without starting over. A cancellation that arrives while
   suspended completes the operation as cancelled on resume. If the system
   suspends again during initialization, the driver stops before the scan again.
-- **Enroll, delete or clear**: suspend returns `NOT_SUPPORTED`. libfprint then
-  cancels the operation, and the device stays usable after resume.
+- **Enroll**: suspend returns `NOT_SUPPORTED`. libfprint then fails the
+  enrollment with `BUSY`, and the device stays usable after resume.
 
 ### Close while suspended
 
@@ -133,7 +130,7 @@ interface as usual.
 
 A scan that is aborted, for example by suspend, may leave a result on the scan
 endpoint, and the next scan would read that old result as its own. This was not
-captured in a USB log; draining is a guard against it. Before each scan the
-driver reads the scan endpoint with a 20 ms timeout until it is empty, at most
-16 times. Each discarded reply is logged as a warning, and if the endpoint is
+captured in a USB log; draining is a guard against it. Before a verification,
+identification or enrollment starts scanning, the driver reads the scan
+endpoint with a 20 ms timeout until it is empty, at most 16 times. Each discarded reply is logged as a warning, and if the endpoint is
 still not empty after 16 reads the operation fails instead of trusting it.

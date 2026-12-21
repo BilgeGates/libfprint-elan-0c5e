@@ -31,6 +31,7 @@ firmware chooses the slot itself.
 | `00`–`09` | Match at this slot |
 | `fd` | No match |
 | `41`–`44` | Finger off-center; retry |
+| `fb` | Unusable image; lift and place the finger again |
 | other | Retry |
 
 Delete answers `40 fe` when the identity is not stored and `40 00` on success.
@@ -40,15 +41,17 @@ Delete answers `40 fe` when the identity is not stored and `40 00` on success.
 After system suspend, and after clear storage, the firmware still answers
 commands but scans no longer report a finger. A USB reset, the 2 s wait and the
 READY…COUNT handshake restore it; no firmware command for power transitions is
-known. The clear opcode is the one used across the ELAN match-on-chip family
+known. This was seen when the suspend interrupted a scan; after a suspend with
+the device open but idle the scan still worked. The clear opcode is the one used across the ELAN match-on-chip family
 (upstream `elanmoc_remove_all_cmd`); on firmware 3014 it was confirmed on the
 tested sensor.
 
 ## Stale scan replies
 
 An aborted scan may leave a reply on endpoint 84; this was not captured in a
-USB log. Before every
-scan the driver reads endpoint 84 with a 20 ms timeout until it times out or
+USB log. Before a
+verification, identification or enrollment starts scanning, the driver reads
+endpoint 84 with a 20 ms timeout until it times out or
 returns no data, at most 16 times.
 
 ## Linux identity representation

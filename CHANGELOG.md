@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Measured on hardware: a suspend while the device is open but idle does not
+  stop the sensor from reporting a finger (3 of 3), so nothing is done there.
+- Documentation checked against the code: removed a stale sentence about the
+  core change, duplicated paragraphs and statements that did not match the code
+  (draining happens once per operation, not before every scan; libfprint does
+  not call the driver for a delete or clear during suspend).
+
 ## 0.2.4 — 2026-11-30
 
 - The test of the 2 s wait after the USB reset allows 50 ms of main loop
@@ -24,12 +33,10 @@
 
 ## 0.2.2 — 2026-11-29
 
-Driver behaviour aligned with the other match-on-chip drivers in libfprint:
-
-- Deleting a print the sensor does not hold succeeds, as in the synaptics and
-  goodixmoc drivers. Before, the driver failed with "not found", so fprintd
-  refused to enroll a finger again after the sensor storage had been cleared
-  (for example by Windows or by a clear in another session).
+- Deleting a print the sensor does not hold succeeds. Before, the driver failed
+  with "not found", so fprintd refused to enroll a finger again after the
+  sensor storage had been cleared (for example by Windows or by a clear in
+  another session).
 - Report the finger status: "needed" while a scan waits for a finger and
   "present" once the sensor has reported one, so desktops can prompt for it.
 - The driver is split into smaller files by responsibility, and the test

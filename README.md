@@ -33,13 +33,14 @@ and contains only this driver.
   screen keeps working.
 - Supports storage delete and clear, so fprintd removes fingers from the sensor
   too. On a system without stored prints fprintd clears the sensor before the
-  first enrollment, which also erases Windows fingerprints on a dual-boot
-  machine.
-- Discards stale replies the sensor leaves behind before each scan.
+  first enrollment, which removes every print on it, including prints enrolled
+  from Windows on a dual-boot machine.
+- Discards stale replies the sensor left behind before an operation starts scanning.
 
 The driver is `elanmoc_legacy`; the upstream `elanmoc` driver is untouched.
-One fix in the libfprint core lets a device close while the system is
-suspended. See [ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The only change to the libfprint core skips sysfs wakeup setup for emulated
+USB devices and is used by the tests alone. See
+[ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Upgrading from 0.1.x
 
@@ -67,7 +68,7 @@ cd packaging/arch
 makepkg
 ```
 
-This builds `libfprint-elan-0c5e 1:1.94.100-10`. Installation and enrollment are
+This builds the version in `packaging/arch/PKGBUILD`. Installation and enrollment are
 described in [INSTALLATION.md](docs/INSTALLATION.md). The package does not
 change PAM, clear the sensor or enroll anything.
 

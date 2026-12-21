@@ -25,29 +25,33 @@ Paths are relative to the bundled `libfprint/` tree. The same changes are in
 ## Driver structure
 
 - `init_run_state()` is the only initialization. Open runs it directly; after
-  resume and after clear it runs as a child state machine through
-  `legacy_start_init()`. Every state handler records its machine in `task_ssm`, so
+  resume and after clear it runs as a child state
+  machine through `legacy_start_init()`. Every state handler records its machine in `task_ssm`, so
   replies always reach the machine that is running.
-- `exchange_full()` in `elanmoc_legacy_usb.c` is the only place that submits USB transfers. It selects
-  endpoint, timeout and cancellable from the exchange kind and retries a
-  zero-length reply up to three times.
-- `legacy_exchange_checked()` handles every reply that needs only a parser: on success
-  the state machine advances, otherwise it fails with the parser's error.
-- `legacy_task_done()` completes every action and then any suspend that was waiting
-  for it.
-- `legacy_print_set_identity()` builds every print the driver returns, from enrollment
-  or from the identity read after a match. `print_get_uid()` reads a stored
+- `exchange_full()` in `elanmoc_legacy_usb.c` is the only place that submits
+  USB transfers. It selects endpoint, timeout and cancellable from the exchange
+  kind and retries a zero-length reply up to three times.
+- `legacy_exchange_checked()` handles every reply that needs only a parser: on
+  success the state machine advances, otherwise it fails with the parser's
+  error.
+- `legacy_task_done()` completes every action and then any suspend that was
+  waiting for it.
+- `legacy_print_set_identity()` builds every print the driver returns, from
+  enrollment or from the identity read after a match. `print_get_uid()` reads a stored
   print for deletion and rejects unknown formats. Verification compares the
   complete stored data with `fp_print_equal()`, so a print in another format
   never matches.
 
-The protocol module has no GObject or USB dependencies and is tested on its own.
+The protocol module uses only GLib and the libfprint error domain, has no USB
+or device state, and is tested on its own.
 
 ## Why these decisions exist
 
-- **Separate driver.** The upstream `elanmoc` protocol differs from firmware
-  3014 in nearly every command. Branching on the PID inside it made both paths
-  harder to review, and touched a driver that other sensors depend on.
+- **Separate driver.** Firmware 3014 differs from the upstream `elanmoc`
+  protocol in identify, finger info and the identity frame of commit and
+  delete, which together appear in most of its state machines. Branching on the
+  PID inside `elanmoc` made both paths harder to review, and touched a driver
+  that other sensors depend on.
 - **Matched INFO instead of listing.** Cold INFO returned no data after a fresh
   enrollment, so the slot is read only after the sensor reports a match.
 - **Drain before scan.** A scan that is aborted, for example by suspend, may
@@ -61,5 +65,5 @@ The protocol module has no GObject or USB dependencies and is tested on its own.
   restarts at COUNT rather than resuming a half-finished one.
 - **Identity checks before USB.** Delete and enroll validate the identity before
   sending anything, so an invalid or foreign print never reaches the sensor.
-- **Two-second reset delay.** A conservative wait after USB reset at open, not
-  a measured minimum. It uses a libfprint timeout, not a blocking sleep.
+- **Two-second reset delay.** A conservative wait after every USB reset, not a
+  measured minimum. It uses a libfprint timeout, not a blocking sleep.

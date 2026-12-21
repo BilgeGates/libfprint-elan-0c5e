@@ -1,7 +1,7 @@
 # Arch source recipe
 
-Builds `libfprint-elan-0c5e 1:1.94.100-10` with only the `elanmoc_legacy`
-driver. Generate the source archive from the repository root, then build:
+Builds `libfprint-elan-0c5e`, at the version in PKGBUILD, with only the
+`elanmoc_legacy` driver. Generate the source archive from the repository root, then build:
 
 ```sh
 ./tools/export-arch-source.py

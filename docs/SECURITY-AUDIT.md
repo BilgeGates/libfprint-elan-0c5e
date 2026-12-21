@@ -73,8 +73,7 @@ libfprint's `fp_print_deserialize()`.
 
 ## Two-second reset delay
 
-`ELAN_LEGACY_RESET_DELAY_MS` is a conservative wait after USB reset at each
-open. It is not a security rule and not a measured minimum. It runs as a
+`ELAN_LEGACY_RESET_DELAY_MS` is a conservative wait after every USB reset. It is not a security rule and not a measured minimum. It runs as a
 libfprint timeout, not a blocking sleep.
 
 ## Remaining limits
@@ -82,9 +81,14 @@ libfprint timeout, not a blocking sleep.
 Hardware results for 0.2.0 are recorded separately. If an enrollment is
 cancelled while the final commit is in flight (a few milliseconds), the sensor
 may keep the print while fprintd reports the enrollment as cancelled; the record
-is then unused, as in other on-chip libfprint drivers. Sanitizers see only the
+is then unused. Sanitizers see only the
 paths the tests execute. Other hardware, firmware and distributions, malicious
 firmware, false-accept rates and liveness are not covered.
+
+## Changes after this audit
+
+- 0.2.3 removed the core change to `fp_device_close()`; see the correction at
+  the top.
 
 ## Reproduce
 

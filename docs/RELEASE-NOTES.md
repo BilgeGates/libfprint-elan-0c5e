@@ -18,9 +18,8 @@ now asks to lift and place the finger again. Arch recipe revision
 
 Released 2026-11-29. Enrolling a finger again now works after the sensor
 storage was cleared elsewhere: deleting a print the sensor no longer holds
-succeeds, as in other match-on-chip drivers. The driver also reports when a
-finger is needed and when one is on the sensor. Arch recipe revision
-1:1.94.100-10.
+succeeds. The driver also reports when a finger is needed and when one is on
+the sensor. Arch recipe revision 1:1.94.100-10.
 
 # 0.2.1
 

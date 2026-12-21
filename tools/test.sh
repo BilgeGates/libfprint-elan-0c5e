@@ -40,6 +40,6 @@ meson test -C "$build" --suite unit-tests --print-errorlogs
 
 cd "$src"
 mapfile -t sources < <(ls libfprint/drivers/elanmoc_legacy/*.[ch] tests/elanmoc_legacy/*.[ch] \
-  tools/*.c libfprint/fp-device.c tests/test-fpi-device.c)
+  tools/*.c)
 uncrustify -c scripts/uncrustify.cfg -q --check "${sources[@]}" 2>/dev/null
 echo "All offline checks passed."
