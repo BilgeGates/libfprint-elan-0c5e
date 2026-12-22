@@ -51,7 +51,7 @@ test_frames (void)
   const guint8 clear[] = { 0x40, 0xff, 0x98 };
   const guint8 firmware[] = { 0x40, 0x19 };
   const guint8 dimensions[] = { 0x00, 0x0c };
-  const guint8 mode[] = { 0x40, 0xff, 0x14, 0x03 };
+  const guint8 mode[] = { 0x40, 0xff, 0x14, 0x03 }, mode_zero[] = { 0x40, 0xff, 0x14, 0x00 };
   const guint8 info[] = { 0x40, 0xff, 0x12, 0x09 };
   const guint8 enroll[] = { 0x40, 0xff, 0x01, 0x02, 0x09, 0x08, 0x00 };
 
@@ -63,8 +63,10 @@ test_frames (void)
   assert_frame (&frame, firmware, sizeof (firmware));
   elan_legacy_frame_dimensions (&frame);
   assert_frame (&frame, dimensions, sizeof (dimensions));
-  elan_legacy_frame_mode (&frame);
+  elan_legacy_frame_mode (&frame, 0x03);
   assert_frame (&frame, mode, sizeof (mode));
+  elan_legacy_frame_mode (&frame, 0x00);
+  assert_frame (&frame, mode_zero, sizeof (mode_zero));
   elan_legacy_frame_info (&frame, 9);
   assert_frame (&frame, info, sizeof (info));
   elan_legacy_frame_enroll (&frame, 2, 8);
@@ -155,11 +157,12 @@ test_parse_simple (void)
   g_autoptr(GError) error = NULL;
   const guint8 ready[] = { 0x40, 0x03 }, busy[] = { 0x40, 0x00 };
   const guint8 ack[] = { 0x40, 0x00 }, nak[] = { 0x40, 0x01 }, no_prefix[] = { 0x41, 0x00 };
-  const guint8 firmware[] = { 0x30, 0x14 }, firmware_new[] = { 0x30, 0x15 };
+  const guint8 firmware[] = { 0x30, 0x14 }, firmware_0302[] = { 0x03, 0x02 };
   const guint8 dimensions[] = { 0x4f, 0x00, 0x4f, 0x00 }, dimensions_bad[] = { 0x4f, 0x00, 0x50, 0x00 };
   const guint8 count[] = { 0x40, 0x0a }, count_bad[] = { 0x40, 0x0b };
   gboolean flag = FALSE;
   guint value = 99;
+  guint16 version;
 
   g_assert_true (elan_legacy_parse_ready (ready, 2, &flag, &error));
   g_assert_true (flag);
@@ -180,13 +183,19 @@ test_parse_simple (void)
   g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
   g_clear_error (&error);
 
-  g_assert_true (elan_legacy_parse_firmware (firmware, 2, &error));
-  g_assert_false (elan_legacy_parse_firmware (firmware_new, 2, &error));
-  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED);
-  g_clear_error (&error);
-  g_assert_false (elan_legacy_parse_firmware (firmware, 3, &error));
+  g_assert_true (elan_legacy_parse_firmware (firmware, 2, &version, &error));
+  g_assert_no_error (error);
+  g_assert_cmphex (version, ==, 0x3014);
+  g_assert_true (elan_legacy_parse_firmware (firmware_0302, 2, &version, &error));
+  g_assert_cmphex (version, ==, 0x0302);
+  version = 0xaaaa;
+  g_assert_false (elan_legacy_parse_firmware (firmware, 3, &version, &error));
   g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
   g_clear_error (&error);
+  g_assert_false (elan_legacy_parse_firmware (firmware, 1, &version, &error));
+  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
+  g_clear_error (&error);
+  g_assert_cmphex (version, ==, 0xaaaa);
 
   g_assert_true (elan_legacy_parse_dimensions (dimensions, 4, &error));
   g_assert_false (elan_legacy_parse_dimensions (dimensions_bad, 4, &error));
@@ -202,6 +211,22 @@ test_parse_simple (void)
   g_assert_false (elan_legacy_parse_count (count_bad, 2, &value, &error));
   g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
   g_assert_cmpuint (value, ==, 99);
+}
+
+static void
+test_firmware_lookup (void)
+{
+  const ElanLegacyFirmware *firmware;
+
+  firmware = elan_legacy_firmware_lookup (0x3014);
+  g_assert_nonnull (firmware);
+  g_assert_cmphex (firmware->version, ==, 0x3014);
+  g_assert_cmphex (firmware->mode, ==, 0x03);
+
+  g_assert_null (elan_legacy_firmware_lookup (0x3015));
+  g_assert_null (elan_legacy_firmware_lookup (0x1430));
+  g_assert_null (elan_legacy_firmware_lookup (0x0000));
+  g_assert_null (elan_legacy_firmware_lookup (0xffff));
 }
 
 static void
@@ -409,6 +434,7 @@ main (int argc, char **argv)
   g_test_add_func ("/elanmoc_legacy/proto/frame-bounds", test_frame_bounds);
   g_test_add_func ("/elanmoc_legacy/proto/uid", test_uid);
   g_test_add_func ("/elanmoc_legacy/proto/parse-simple", test_parse_simple);
+  g_test_add_func ("/elanmoc_legacy/proto/firmware-lookup", test_firmware_lookup);
   g_test_add_func ("/elanmoc_legacy/proto/parse-scan", test_parse_scan);
   g_test_add_func ("/elanmoc_legacy/proto/parse-enroll-delete", test_parse_enroll_delete);
   g_test_add_func ("/elanmoc_legacy/proto/parse-info", test_parse_info);

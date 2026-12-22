@@ -7,8 +7,8 @@ Target: USB `04f3:0c5e`, interface 0, firmware raw bytes `30 14`, sensor dimensi
 | Operation | OUT bytes / size | IN endpoint / result |
 | --- | --- | --- |
 | READY | `40 ff 00`, 3 bytes | 83, `40 03` |
-| Mode | `40 ff 14 03`, 4 bytes | 83, `40 00` |
-| Firmware | `40 19`, 2 bytes | 83, raw `30 14` (no 40 prefix) |
+| Firmware | `40 19`, 2 bytes | 83, raw version, for example `30 14` (no 40 prefix) |
+| Mode | `40 ff 14 mode`, 4 bytes; the value depends on the firmware | 83, `40 00` |
 | Dimensions | `00 0c`, 2 bytes | 83, four dimension bytes |
 | Active count | `40 ff 04`, 3 bytes | 83, `40 NN` |
 | Identify | `40 ff 03`, 3 bytes | 84, `40 slot` or a status code (see below) |
@@ -35,6 +35,32 @@ firmware chooses the slot itself.
 | other | Retry |
 
 Delete answers `40 fe` when the identity is not stored and `40 00` on success.
+
+## Firmware versions
+
+MODE is sent during initialization and before every identification. Its value
+depends on the firmware, so the version is read first, and a version that is
+not listed here is refused without sending MODE.
+
+| Firmware | Mode | Verified |
+| --- | --- | --- |
+| `3014` | `03` | On hardware by this project, see [Testing](TESTING.md) |
+
+A wrong value can do harm: for the related sensor `04f3:0c55`, a user reported
+that mode `03` erased the stored prints (libfprint !668).
+
+### Adding a firmware
+
+1. Read the version from the error `Firmware XXXX is not supported`.
+2. Find the MODE value on a sensor whose prints may be lost. COUNT
+   (`40 ff 04`) must be the same before and after MODE.
+3. Check on that sensor: enroll, verify, a wrong finger, identify, delete,
+   clear, and a verification waiting across suspend.
+4. Add the version to `firmwares[]` in `elanmoc_legacy_proto.c`, extend
+   `test_firmware_lookup` and add a row to the table above.
+
+A firmware that differs in more than the MODE value gets a new field in
+`ElanLegacyFirmware`, not a version check in the driver code.
 
 ## Firmware state
 

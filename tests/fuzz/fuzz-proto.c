@@ -72,14 +72,20 @@ check_replies (const guint8 *reply, gsize len)
   gboolean flag = FALSE, ok;
   GError *error = NULL;
   gsize uid_len;
+  const ElanLegacyFirmware *firmware;
   guint value;
+  guint16 version;
 
   ok = elan_legacy_parse_ready (reply, len, &flag, &error);
   check_result (ok, &error);
   ok = elan_legacy_parse_ack (reply, len, &error);
   check_result (ok, &error);
-  ok = elan_legacy_parse_firmware (reply, len, &error);
+  version = 0;
+  ok = elan_legacy_parse_firmware (reply, len, &version, &error);
   check_result (ok, &error);
+  CHECK (!ok || version == ((reply[0] << 8) | reply[1]));
+  firmware = elan_legacy_firmware_lookup (version);
+  CHECK (firmware == NULL || firmware->version == version);
   ok = elan_legacy_parse_dimensions (reply, len, &error);
   check_result (ok, &error);
 

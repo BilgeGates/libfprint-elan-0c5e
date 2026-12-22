@@ -53,6 +53,11 @@ void expect_drain_stale (const char *hex);
 void after_last_step (StepHook hook,
                       gpointer data);
 
+void script_firmware (const char *version,
+                      const char *mode);
+void expect_firmware (void);
+void expect_mode_out (void);
+void expect_mode (void);
 void script_init_start (void);
 void script_handshake (guint count);
 void script_open (guint count);

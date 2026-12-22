@@ -9,8 +9,8 @@ hard failure in the driver tests.
 
 | Suite | Tests | Covers |
 | --- | --- | --- |
-| `elanmoc-legacy-proto` | 10 | Every frame, identity bounds and format, all 256 status values, every byte of INFO replies mutated to every value, every reply length |
-| `elanmoc-legacy-open` | 15 | READY retry and exhaustion, wrong firmware/dimensions, refused MODE, invalid COUNT, short replies, transport errors, empty packets, failed USB reset and claim, failed ABORT and failed release on close |
+| `elanmoc-legacy-proto` | 11 | Every frame, the firmware table, identity bounds and format, all 256 status values, every byte of INFO replies mutated to every value, every reply length |
+| `elanmoc-legacy-open` | 15 | READY retry and exhaustion, unknown firmware refused before MODE, wrong dimensions, refused MODE, invalid COUNT, short replies, transport errors, empty packets, failed USB reset and claim, failed ABORT and failed release on close |
 | `elanmoc-legacy-verify` | 21 | Match, finger status while waiting and after the scan, short INFO, no match, other or foreign identity, empty identity, empty sensor, retries (center, lift and place again, general), stale replies and a stale flood, transport errors, cancellation (including a failed ABORT and cancel before scan), identify with and without the print in the gallery |
 | `elanmoc-legacy-enroll-delete` | 17 | Enrollment, enrollment without finger, username or date, full storage, refused commit, cancel, identity too long; delete success, print already absent and empty sensor (both succeed), unchanged count, foreign print, unknown print format; clear success, refused, prints remaining, transport error, failed initialization after clear |
 | `elanmoc-legacy-suspend` | 12 | Idle, during scan, between steps, failed ABORT, cancel while suspended, suspend after match, device lost on resume, failed initialization after resume, cancel and a second suspend during that initialization, no reset for the next verification, suspend during enrollment |

@@ -100,9 +100,9 @@ elan_legacy_frame_dimensions (ElanLegacyFrame *frame)
 }
 
 void
-elan_legacy_frame_mode (ElanLegacyFrame *frame)
+elan_legacy_frame_mode (ElanLegacyFrame *frame, guint8 mode)
 {
-  const guint8 bytes[] = { 0x40, 0xff, ELAN_LEGACY_OP_MODE, 0x03 };
+  const guint8 bytes[] = { 0x40, 0xff, ELAN_LEGACY_OP_MODE, mode };
 
   frame_set (frame, bytes, sizeof (bytes));
 }
@@ -217,12 +217,24 @@ elan_legacy_parse_ack (const guint8 *reply, gsize len, GError **error)
   return TRUE;
 }
 
+/* MODE differs between firmware versions, so unlisted ones are refused. */
+static const ElanLegacyFirmware firmwares[] = {
+  { .version = 0x3014, .mode = 0x03 },
+};
+
+const ElanLegacyFirmware *
+elan_legacy_firmware_lookup (guint16 version)
+{
+  for (gsize i = 0; i < G_N_ELEMENTS (firmwares); i++)
+    if (firmwares[i].version == version)
+      return &firmwares[i];
+  return NULL;
+}
+
 /* The firmware reply is the only one without the 0x40 prefix. */
 gboolean
-elan_legacy_parse_firmware (const guint8 *reply, gsize len, GError **error)
+elan_legacy_parse_firmware (const guint8 *reply, gsize len, guint16 *version, GError **error)
 {
-  guint version;
-
   if (len != 2)
     {
       g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
@@ -230,13 +242,7 @@ elan_legacy_parse_firmware (const guint8 *reply, gsize len, GError **error)
       return FALSE;
     }
 
-  version = (reply[0] << 8) | reply[1];
-  if (version != ELAN_LEGACY_FIRMWARE)
-    {
-      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED,
-                   "Firmware %04x is not supported", version);
-      return FALSE;
-    }
+  *version = (reply[0] << 8) | reply[1];
   return TRUE;
 }
 

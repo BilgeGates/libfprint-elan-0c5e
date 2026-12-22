@@ -40,25 +40,27 @@ typedef enum {
 
 struct _FpiDeviceElanmocLegacy
 {
-  FpDevice      parent;
+  FpDevice                  parent;
 
-  FpiSsm       *task_ssm;
-  GCancellable *scan_cancellable;
-  gboolean      claimed;
-  gboolean      needs_init;
-  gboolean      scanning;
-  gboolean      suspend_requested;
-  gboolean      suspended;
+  FpiSsm                   *task_ssm;
+  GCancellable             *scan_cancellable;
+  gboolean                  claimed;
+  gboolean                  needs_init;
+  gboolean                  scanning;
+  gboolean                  suspend_requested;
+  gboolean                  suspended;
 
-  guint         count;
-  guint         count_before;
-  guint         ready_tries;
-  guint         drained;
-  guint         stage;
-  guint         slot;
+  guint                     count;
+  guint                     count_before;
+  guint                     ready_tries;
+  guint                     drained;
+  guint                     stage;
+  guint                     slot;
 
-  guint8        uid[ELAN_LEGACY_UID_MAX];
-  gsize         uid_len;
+  const ElanLegacyFirmware *firmware;
+
+  guint8                    uid[ELAN_LEGACY_UID_MAX];
+  gsize                     uid_len;
 };
 
 G_DEFINE_TYPE (FpiDeviceElanmocLegacy, fpi_device_elanmoc_legacy, FP_TYPE_DEVICE)
@@ -389,8 +391,8 @@ enum init_states {
   INIT_RESET,
   INIT_CLAIM,
   INIT_READY,
-  INIT_MODE,
   INIT_FIRMWARE,
+  INIT_MODE,
   INIT_DIMENSIONS,
   INIT_COUNT,
   INIT_NUM_STATES,
@@ -473,6 +475,26 @@ init_ready_cb (FpiDeviceElanmocLegacy *self, const guint8 *reply, gsize len, GEr
 }
 
 static void
+init_firmware_cb (FpiDeviceElanmocLegacy *self, const guint8 *reply, gsize len, GError *error)
+{
+  guint16 version;
+
+  if (!error && elan_legacy_parse_firmware (reply, len, &version, &error))
+    {
+      fp_dbg ("Firmware %04x", version);
+      self->firmware = elan_legacy_firmware_lookup (version);
+      if (!self->firmware)
+        error = fpi_device_error_new_msg (FP_DEVICE_ERROR_NOT_SUPPORTED,
+                                          "Firmware %04x is not supported", version);
+    }
+
+  if (error)
+    fpi_ssm_mark_failed (self->task_ssm, error);
+  else
+    fpi_ssm_next_state (self->task_ssm);
+}
+
+static void
 init_run_state (FpiSsm *ssm, FpDevice *device)
 {
   FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
@@ -513,14 +535,14 @@ init_run_state (FpiSsm *ssm, FpDevice *device)
       legacy_exchange_command (self, ELAN_LEGACY_OP_READY, 2, init_ready_cb);
       break;
 
-    case INIT_MODE:
-      elan_legacy_frame_mode (&frame);
-      legacy_exchange_checked (self, &frame, 2, elan_legacy_parse_ack);
-      break;
-
     case INIT_FIRMWARE:
       elan_legacy_frame_firmware (&frame);
-      legacy_exchange_checked (self, &frame, 2, elan_legacy_parse_firmware);
+      legacy_exchange (self, &frame, EXCHANGE_COMMAND, 2, init_firmware_cb);
+      break;
+
+    case INIT_MODE:
+      elan_legacy_frame_mode (&frame, self->firmware->mode);
+      legacy_exchange_checked (self, &frame, 2, elan_legacy_parse_ack);
       break;
 
     case INIT_DIMENSIONS:
@@ -734,7 +756,7 @@ identify_run_state (FpiSsm *ssm, FpDevice *device)
           fpi_ssm_mark_completed (ssm);
           break;
         }
-      elan_legacy_frame_mode (&frame);
+      elan_legacy_frame_mode (&frame, self->firmware->mode);
       legacy_exchange_checked (self, &frame, 2, elan_legacy_parse_ack);
       break;
 

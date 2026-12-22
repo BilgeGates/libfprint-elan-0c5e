@@ -151,8 +151,7 @@ test_before_scan (Fixture *fixture, gconstpointer data)
   expect_out ("40 ff 04");
   expect_reply ("40 01");
   after_last_step (request_suspend, &run);
-  expect_out ("40 ff 14 03");
-  expect_reply ("40 00");
+  expect_mode ();
   expect_drain_empty ();
 
   start_verify (&run, fixture->device);
@@ -273,7 +272,8 @@ test_reinit_fails (Fixture *fixture, gconstpointer data)
   script_init_start ();
   expect_out ("40 ff 00");
   expect_reply ("40 03");
-  expect_out ("40 ff 14 03");
+  expect_firmware ();
+  expect_mode_out ();
   expect_reply_error (G_USB_DEVICE_ERROR_IO);
   resume (fixture->device);
   g_assert_false (finish_verify (&run, &matched, &error));
@@ -336,8 +336,7 @@ test_suspend_during_reinit (Fixture *fixture, gconstpointer data)
   script_handshake (1);
   expect_out ("40 ff 04");
   expect_reply ("40 01");
-  expect_out ("40 ff 14 03");
-  expect_reply ("40 00");
+  expect_mode ();
   expect_drain_empty ();
   resume (fixture->device);
   finish_suspend (&run, TRUE);

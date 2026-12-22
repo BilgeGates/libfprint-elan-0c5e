@@ -46,6 +46,8 @@ typedef struct
 } Step;
 
 static GArray *script;
+static const char *firmware_reply = "30 14";
+static const char *mode_command = "40 ff 14 03";
 static guint next_step;
 
 #define RESET_DELAY_SLACK_MS 50
@@ -264,6 +266,33 @@ after_last_step (StepHook hook, gpointer data)
 }
 
 void
+script_firmware (const char *version, const char *mode)
+{
+  firmware_reply = version;
+  mode_command = mode;
+}
+
+void
+expect_firmware (void)
+{
+  expect_out ("40 19");
+  expect_reply (firmware_reply);
+}
+
+void
+expect_mode_out (void)
+{
+  expect_out (mode_command);
+}
+
+void
+expect_mode (void)
+{
+  expect_mode_out ();
+  expect_reply ("40 00");
+}
+
+void
 script_init_start (void)
 {
   expect_reset ();
@@ -277,10 +306,8 @@ script_handshake (guint count)
 
   expect_out ("40 ff 00");
   expect_reply ("40 03");
-  expect_out ("40 ff 14 03");
-  expect_reply ("40 00");
-  expect_out ("40 19");
-  expect_reply ("30 14");
+  expect_firmware ();
+  expect_mode ();
   expect_out ("00 0c");
   expect_reply ("4f 00 4f 00");
   expect_out ("40 ff 04");
@@ -308,8 +335,7 @@ script_identify (guint count)
 
   expect_out ("40 ff 04");
   expect_reply (count_reply);
-  expect_out ("40 ff 14 03");
-  expect_reply ("40 00");
+  expect_mode ();
   expect_drain_empty ();
   expect_out ("40 ff 03");
 }
@@ -324,6 +350,7 @@ transcript_finish (void)
 
   g_clear_pointer (&script, g_array_unref);
   next_step = 0;
+  script_firmware ("30 14", "40 ff 14 03");
 
   g_assert_null (held_task);
   g_clear_pointer (&identity, g_free);

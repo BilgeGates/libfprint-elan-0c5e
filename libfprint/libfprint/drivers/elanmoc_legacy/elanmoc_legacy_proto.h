@@ -25,7 +25,6 @@
 #define ELAN_LEGACY_EP_CMD_IN 0x83
 #define ELAN_LEGACY_EP_SCAN_IN 0x84
 
-#define ELAN_LEGACY_FIRMWARE 0x3014
 #define ELAN_LEGACY_SENSOR_SIZE 0x4f
 #define ELAN_LEGACY_MAX_PRINTS 10
 #define ELAN_LEGACY_ENROLL_STAGES 9
@@ -55,6 +54,12 @@ typedef struct
   gsize  len;
 } ElanLegacyFrame;
 
+typedef struct
+{
+  guint16 version;
+  guint8  mode;
+} ElanLegacyFirmware;
+
 typedef enum {
   ELAN_LEGACY_SCAN_MATCH,
   ELAN_LEGACY_SCAN_NO_MATCH,
@@ -67,7 +72,8 @@ void     elan_legacy_frame_command (ElanLegacyFrame *frame,
                                     ElanLegacyOp     op);
 void     elan_legacy_frame_firmware (ElanLegacyFrame *frame);
 void     elan_legacy_frame_dimensions (ElanLegacyFrame *frame);
-void     elan_legacy_frame_mode (ElanLegacyFrame *frame);
+void     elan_legacy_frame_mode (ElanLegacyFrame *frame,
+                                 guint8           mode);
 void     elan_legacy_frame_info (ElanLegacyFrame *frame,
                                  guint            slot);
 void     elan_legacy_frame_enroll (ElanLegacyFrame *frame,
@@ -78,6 +84,8 @@ gboolean elan_legacy_frame_identity (ElanLegacyFrame *frame,
                                      const guint8    *uid,
                                      gsize            uid_len,
                                      GError         **error);
+
+const ElanLegacyFirmware *elan_legacy_firmware_lookup (guint16 version);
 
 gboolean elan_legacy_uid_valid (const guint8 *uid,
                                 gsize         uid_len);
@@ -91,6 +99,7 @@ gboolean elan_legacy_parse_ack (const guint8 *reply,
                                 GError      **error);
 gboolean elan_legacy_parse_firmware (const guint8 *reply,
                                      gsize         len,
+                                     guint16      *version,
                                      GError      **error);
 gboolean elan_legacy_parse_dimensions (const guint8 *reply,
                                        gsize         len,

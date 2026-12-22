@@ -65,7 +65,9 @@ sensor.
 
 Initialization is one state machine: release the interface if it is claimed,
 USB reset, 2 s wait for the firmware, claim interface 0, then READY (retried up
-to 500 times), MODE, firmware 0x3014, dimensions 79×79 and COUNT.
+to 500 times), firmware version, MODE, dimensions 79×79 and COUNT. The MODE
+value comes from the firmware table; a version that is not in the table is
+refused before MODE is sent (see [Protocol](PROTOCOL.md#firmware-versions)).
 
 It runs at open, and as a child step of an action after an event that resets
 the firmware's scan state. On this firmware two such events were found on

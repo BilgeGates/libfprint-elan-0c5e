@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The firmware version is read before MODE is sent. An unsupported firmware
+  used to receive MODE `03` before it was refused. The MODE value now comes from
+  a firmware table; for 3014 it is unchanged.
 - The driver is two source files, `elanmoc_legacy.c` and `elanmoc_legacy_proto.c`,
   and its `verify` and `probe` functions are gone: libfprint runs verify through
   `identify` and has the same default probe. The commands sent to the sensor are

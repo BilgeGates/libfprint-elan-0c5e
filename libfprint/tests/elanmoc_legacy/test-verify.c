@@ -189,8 +189,7 @@ test_stale_replies (Fixture *fixture, gconstpointer data)
 {
   expect_out ("40 ff 04");
   expect_reply ("40 01");
-  expect_out ("40 ff 14 03");
-  expect_reply ("40 00");
+  expect_mode ();
   expect_drain_stale ("40 00");
   expect_drain_stale ("40 00");
   expect_drain_empty ();
@@ -208,8 +207,7 @@ test_stale_flood (Fixture *fixture, gconstpointer data)
 {
   expect_out ("40 ff 04");
   expect_reply ("40 01");
-  expect_out ("40 ff 14 03");
-  expect_reply ("40 00");
+  expect_mode ();
   for (guint i = 0; i < ELAN_LEGACY_DRAIN_MAX; i++)
     {
       expect_drain_stale ("40 00");
@@ -319,8 +317,7 @@ test_cancel_before_scan (Fixture *fixture, gconstpointer data)
   expect_out ("40 ff 04");
   expect_reply ("40 01");
   after_last_step (cancel_now, cancellable);
-  expect_out ("40 ff 14 03");
-  expect_reply ("40 00");
+  expect_mode ();
   expect_drain_empty ();
 
   g_assert_false (fp_device_verify_sync (fixture->device, print, cancellable, NULL, NULL,

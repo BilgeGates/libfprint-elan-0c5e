@@ -87,8 +87,6 @@ test_open_firmware (Fixture *fixture, gconstpointer data)
   script_init_start ();
   expect_out ("40 ff 00");
   expect_reply ("40 03");
-  expect_out ("40 ff 14 03");
-  expect_reply ("40 00");
   expect_out ("40 19");
   expect_reply ("30 15");
 
@@ -101,10 +99,8 @@ test_open_dimensions (Fixture *fixture, gconstpointer data)
   script_init_start ();
   expect_out ("40 ff 00");
   expect_reply ("40 03");
-  expect_out ("40 ff 14 03");
-  expect_reply ("40 00");
-  expect_out ("40 19");
-  expect_reply ("30 14");
+  expect_firmware ();
+  expect_mode ();
   expect_out ("00 0c");
   expect_reply ("50 00 50 00");
 
@@ -117,7 +113,8 @@ test_open_mode_refused (Fixture *fixture, gconstpointer data)
   script_init_start ();
   expect_out ("40 ff 00");
   expect_reply ("40 03");
-  expect_out ("40 ff 14 03");
+  expect_firmware ();
+  expect_mode_out ();
   expect_reply ("40 01");
 
   assert_open_fails (fixture, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
@@ -129,10 +126,8 @@ test_open_count_invalid (Fixture *fixture, gconstpointer data)
   script_init_start ();
   expect_out ("40 ff 00");
   expect_reply ("40 03");
-  expect_out ("40 ff 14 03");
-  expect_reply ("40 00");
-  expect_out ("40 19");
-  expect_reply ("30 14");
+  expect_firmware ();
+  expect_mode ();
   expect_out ("00 0c");
   expect_reply ("4f 00 4f 00");
   expect_out ("40 ff 04");
@@ -170,10 +165,8 @@ test_open_empty_packets (Fixture *fixture, gconstpointer data)
   for (guint i = 0; i < ELAN_LEGACY_EMPTY_READS_MAX; i++)
     expect_reply ("");
   expect_reply ("40 03");
-  expect_out ("40 ff 14 03");
-  expect_reply ("40 00");
-  expect_out ("40 19");
-  expect_reply ("30 14");
+  expect_firmware ();
+  expect_mode ();
   expect_out ("00 0c");
   expect_reply ("4f 00 4f 00");
   expect_out ("40 ff 04");

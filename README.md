@@ -24,7 +24,7 @@ and contains only this driver.
 
 ## What it does
 
-- Initializes firmware 3014 after a USB reset and checks firmware and sensor size.
+- Initializes the sensor after a USB reset and checks firmware and sensor size.
 - Enrolls in nine stages, verifies and identifies, and deletes one print by its
   identity. A match counts only if the identity read back from the sensor equals
   the requested print.
