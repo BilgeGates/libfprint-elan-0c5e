@@ -18,6 +18,8 @@ driver is needed.
 | System | Arch Linux x86_64 |
 | Integration | libfprint 1.94.100, fprintd 1.94.5, KDE Plasma |
 
+Firmware `0302` is accepted too, but not yet tested with this driver.
+
 Check `lsusb -d 04f3:0c5e` before installing. Other hardware, firmware and
 distributions are untested. The package replaces the distribution's libfprint
 and contains only this driver.

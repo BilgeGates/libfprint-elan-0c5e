@@ -44,7 +44,12 @@ not listed here is refused without sending MODE.
 
 | Firmware | Mode | Verified |
 | --- | --- | --- |
+| `0302` | `00` | By a user on another HP ProBook 450 G8 with a patched `elanmoc` (libfprint !724); not yet with this driver |
 | `3014` | `03` | On hardware by this project, see [Testing](TESTING.md) |
+
+On `0302`, the same user reported that mode `03` answers every scan with
+`40 fd` (no match). Once mode `00` was set, matching kept working across USB
+resets until the storage was cleared, so a test should start with a clear.
 
 A wrong value can do harm: for the related sensor `04f3:0c55`, a user reported
 that mode `03` erased the stored prints (libfprint !668).

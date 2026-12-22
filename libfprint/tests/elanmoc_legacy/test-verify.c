@@ -374,7 +374,8 @@ main (int argc, char **argv)
   g_test_init (&argc, &argv, NULL);
 
 #define ADD(path, test) \
-  g_test_add ("/elanmoc_legacy/" path, Fixture, NULL, fixture_setup_open, test, fixture_teardown)
+  g_test_add ("/elanmoc_legacy/" path, Fixture, NULL, fixture_setup_open, test, fixture_teardown); \
+  g_test_add ("/elanmoc_legacy/firmware-0302/" path, Fixture, &firmware_0302, fixture_setup_open, test, fixture_teardown)
 
   ADD ("verify/match", test_match);
   ADD ("verify/finger-status", test_finger_status);

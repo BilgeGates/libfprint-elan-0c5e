@@ -442,7 +442,8 @@ main (int argc, char **argv)
   g_test_init (&argc, &argv, NULL);
 
 #define ADD(path, test) \
-  g_test_add ("/elanmoc_legacy/suspend/" path, Fixture, NULL, fixture_setup_open, test, fixture_teardown)
+  g_test_add ("/elanmoc_legacy/suspend/" path, Fixture, NULL, fixture_setup_open, test, fixture_teardown); \
+  g_test_add ("/elanmoc_legacy/firmware-0302/suspend/" path, Fixture, &firmware_0302, fixture_setup_open, test, fixture_teardown)
 
   ADD ("idle", test_idle);
   ADD ("during-scan", test_during_scan);

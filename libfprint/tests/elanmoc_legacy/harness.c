@@ -99,6 +99,10 @@ fixture_setup (Fixture *fixture, gconstpointer data)
   g_autoptr(JsonParser) parser = json_parser_new ();
   g_autoptr(GPtrArray) devices = NULL;
   g_autoptr(GAsyncResult) result = NULL;
+  const TestFirmware *firmware = data;
+
+  if (firmware)
+    script_firmware (firmware->version, firmware->mode);
 
   g_setenv ("FP_DEVICE_EMULATION", "1", TRUE);
   FP_DEVICE_CLASS (type_class)->probe = probe;

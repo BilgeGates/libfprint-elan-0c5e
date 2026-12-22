@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Firmware 0302 is accepted, with MODE `00`. The value comes from a user report
+  (libfprint !724); this driver has not been tested on that firmware yet.
 - If the initialization after resume or after clearing the storage fails, the
   next verification or enrollment runs it again. Before, it was skipped and
   the scan started on a sensor that was not initialized.

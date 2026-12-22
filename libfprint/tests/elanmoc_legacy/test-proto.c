@@ -223,6 +223,11 @@ test_firmware_lookup (void)
   g_assert_cmphex (firmware->version, ==, 0x3014);
   g_assert_cmphex (firmware->mode, ==, 0x03);
 
+  firmware = elan_legacy_firmware_lookup (0x0302);
+  g_assert_nonnull (firmware);
+  g_assert_cmphex (firmware->version, ==, 0x0302);
+  g_assert_cmphex (firmware->mode, ==, 0x00);
+
   g_assert_null (elan_legacy_firmware_lookup (0x3015));
   g_assert_null (elan_legacy_firmware_lookup (0x1430));
   g_assert_null (elan_legacy_firmware_lookup (0x0000));

@@ -243,6 +243,10 @@ main (int argc, char **argv)
   g_test_add ("/elanmoc_legacy/" path, Fixture, NULL, setup, test, fixture_teardown)
 
   ADD ("open/ok", fixture_setup, test_open);
+  g_test_add ("/elanmoc_legacy/firmware-0302/open/ok", Fixture, &firmware_0302,
+              fixture_setup, test_open, fixture_teardown);
+  g_test_add ("/elanmoc_legacy/firmware-0302/open/mode-refused", Fixture, &firmware_0302,
+              fixture_setup, test_open_mode_refused, fixture_teardown);
   ADD ("open/ready-retry", fixture_setup, test_open_ready_retry);
   ADD ("open/never-ready", fixture_setup, test_open_never_ready);
   ADD ("open/firmware-unsupported", fixture_setup, test_open_firmware);

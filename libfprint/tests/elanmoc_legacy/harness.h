@@ -28,6 +28,15 @@
 
 typedef void (*StepHook) (gpointer data);
 
+/* Passed as test data to run a test against another firmware. */
+typedef struct
+{
+  const char *version;
+  const char *mode;
+} TestFirmware;
+
+extern const TestFirmware firmware_0302;
+
 void expect_out (const char *hex);
 void expect_out_identity (guint8 op);
 const char *captured_identity (void);

@@ -48,6 +48,8 @@ typedef struct
 static GArray *script;
 static const char *firmware_reply = "30 14";
 static const char *mode_command = "40 ff 14 03";
+
+const TestFirmware firmware_0302 = { "03 02", "40 ff 14 00" };
 static guint next_step;
 
 #define RESET_DELAY_SLACK_MS 50

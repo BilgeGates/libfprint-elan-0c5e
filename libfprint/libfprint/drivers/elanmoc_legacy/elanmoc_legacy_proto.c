@@ -219,6 +219,7 @@ elan_legacy_parse_ack (const guint8 *reply, gsize len, GError **error)
 
 /* MODE differs between firmware versions, so unlisted ones are refused. */
 static const ElanLegacyFirmware firmwares[] = {
+  { .version = 0x0302, .mode = 0x00 },
   { .version = 0x3014, .mode = 0x03 },
 };
 
