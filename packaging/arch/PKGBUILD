@@ -2,8 +2,8 @@
 pkgname=libfprint-elan-0c5e
 epoch=1
 pkgver=1.94.100
-pkgrel=12
-pkgdesc='libfprint with the elanmoc_legacy driver for ELAN 04f3:0c5e (firmware 3014)'
+pkgrel=13
+pkgdesc='libfprint with the elanmoc_legacy driver for ELAN 04f3:0c5e (firmware 3014 and 0302)'
 arch=('x86_64')
 url='https://github.com/BilgeGates/libfprint-elan-0c5e'
 license=('LGPL-2.1-or-later')
@@ -14,7 +14,7 @@ conflicts=('libfprint')
 options=('!debug')
 install=libfprint-elan-0c5e.install
 source=('libfprint-elan-source.tar.gz')
-sha256sums=('a5835a3e1f81903e80b3c3b35d28f97c859fddd07e3daec88567fb43ea3933dc')
+sha256sums=('6102e71828a5819a58312ac6413c92cc42b832a551760b26a5a4041d4fa2a518')
 
 build() {
   arch-meson "$srcdir/libfprint-elan-source" build \

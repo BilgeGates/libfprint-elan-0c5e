@@ -1,9 +1,9 @@
 diff --git a/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.c b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.c
 new file mode 100644
-index 0000000..cba65b3
+index 0000000..dfba3ed
 --- /dev/null
 +++ b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.c
-@@ -0,0 +1,1149 @@
+@@ -0,0 +1,1187 @@
 +/*
 + * ELAN 04f3:0c5e (firmware 0x3014) match-on-chip driver for libfprint
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -46,25 +46,27 @@ index 0000000..cba65b3
 +
 +struct _FpiDeviceElanmocLegacy
 +{
-+  FpDevice      parent;
++  FpDevice                  parent;
 +
-+  FpiSsm       *task_ssm;
-+  GCancellable *scan_cancellable;
-+  gboolean      claimed;
-+  gboolean      needs_init;
-+  gboolean      scanning;
-+  gboolean      suspend_requested;
-+  gboolean      suspended;
++  FpiSsm                   *task_ssm;
++  GCancellable             *scan_cancellable;
++  gboolean                  claimed;
++  gboolean                  needs_init;
++  gboolean                  scanning;
++  gboolean                  suspend_requested;
++  gboolean                  suspended;
 +
-+  guint         count;
-+  guint         count_before;
-+  guint         ready_tries;
-+  guint         drained;
-+  guint         stage;
-+  guint         slot;
++  guint                     count;
++  guint                     count_before;
++  guint                     ready_tries;
++  guint                     drained;
++  guint                     stage;
++  guint                     slot;
 +
-+  guint8        uid[ELAN_LEGACY_UID_MAX];
-+  gsize         uid_len;
++  const ElanLegacyFirmware *firmware;
++
++  guint8                    uid[ELAN_LEGACY_UID_MAX];
++  gsize                     uid_len;
 +};
 +
 +G_DEFINE_TYPE (FpiDeviceElanmocLegacy, fpi_device_elanmoc_legacy, FP_TYPE_DEVICE)
@@ -395,10 +397,11 @@ index 0000000..cba65b3
 +  INIT_RESET,
 +  INIT_CLAIM,
 +  INIT_READY,
-+  INIT_MODE,
 +  INIT_FIRMWARE,
++  INIT_MODE,
 +  INIT_DIMENSIONS,
 +  INIT_COUNT,
++  INIT_DONE,
 +  INIT_NUM_STATES,
 +};
 +
@@ -479,6 +482,26 @@ index 0000000..cba65b3
 +}
 +
 +static void
++init_firmware_cb (FpiDeviceElanmocLegacy *self, const guint8 *reply, gsize len, GError *error)
++{
++  guint16 version;
++
++  if (!error && elan_legacy_parse_firmware (reply, len, &version, &error))
++    {
++      fp_dbg ("Firmware %04x", version);
++      self->firmware = elan_legacy_firmware_lookup (version);
++      if (!self->firmware)
++        error = fpi_device_error_new_msg (FP_DEVICE_ERROR_NOT_SUPPORTED,
++                                          "Firmware %04x is not supported", version);
++    }
++
++  if (error)
++    fpi_ssm_mark_failed (self->task_ssm, error);
++  else
++    fpi_ssm_next_state (self->task_ssm);
++}
++
++static void
 +init_run_state (FpiSsm *ssm, FpDevice *device)
 +{
 +  FpiDeviceElanmocLegacy *self = FPI_DEVICE_ELANMOC_LEGACY (device);
@@ -491,6 +514,7 @@ index 0000000..cba65b3
 +  switch (fpi_ssm_get_cur_state (ssm))
 +    {
 +    case INIT_RESET:
++      self->needs_init = TRUE;
 +      if (!legacy_release_interface (self, &error))
 +        {
 +          fp_dbg ("Releasing the interface before reset failed: %s", error->message);
@@ -519,14 +543,14 @@ index 0000000..cba65b3
 +      legacy_exchange_command (self, ELAN_LEGACY_OP_READY, 2, init_ready_cb);
 +      break;
 +
-+    case INIT_MODE:
-+      elan_legacy_frame_mode (&frame);
-+      legacy_exchange_checked (self, &frame, 2, elan_legacy_parse_ack);
-+      break;
-+
 +    case INIT_FIRMWARE:
 +      elan_legacy_frame_firmware (&frame);
-+      legacy_exchange_checked (self, &frame, 2, elan_legacy_parse_firmware);
++      legacy_exchange (self, &frame, EXCHANGE_COMMAND, 2, init_firmware_cb);
++      break;
++
++    case INIT_MODE:
++      elan_legacy_frame_mode (&frame, self->firmware->mode);
++      legacy_exchange_checked (self, &frame, 2, elan_legacy_parse_ack);
 +      break;
 +
 +    case INIT_DIMENSIONS:
@@ -537,6 +561,11 @@ index 0000000..cba65b3
 +    case INIT_COUNT:
 +      legacy_exchange_command (self, ELAN_LEGACY_OP_COUNT, 2, legacy_count_cb);
 +      break;
++
++    case INIT_DONE:
++      self->needs_init = FALSE;
++      fpi_ssm_mark_completed (ssm);
++      break;
 +    }
 +}
 +
@@ -544,6 +573,16 @@ index 0000000..cba65b3
 +legacy_start_init (FpiDeviceElanmocLegacy *self, FpiSsm *parent)
 +{
 +  fpi_ssm_start_subsm (parent, fpi_ssm_new (FP_DEVICE (self), init_run_state, INIT_NUM_STATES));
++}
++
++/* A failed initialization leaves needs_init set, so the next action retries it. */
++static void
++legacy_init_if_needed (FpiDeviceElanmocLegacy *self, FpiSsm *parent)
++{
++  if (self->needs_init)
++    legacy_start_init (self, parent);
++  else
++    fpi_ssm_next_state (parent);
 +}
 +
 +static void
@@ -715,13 +754,7 @@ index 0000000..cba65b3
 +  switch (fpi_ssm_get_cur_state (ssm))
 +    {
 +    case IDENTIFY_INIT:
-+      if (!self->needs_init)
-+        {
-+          fpi_ssm_next_state (ssm);
-+          break;
-+        }
-+      self->needs_init = FALSE;
-+      legacy_start_init (self, ssm);
++      legacy_init_if_needed (self, ssm);
 +      break;
 +
 +    case IDENTIFY_COUNT:
@@ -740,7 +773,7 @@ index 0000000..cba65b3
 +          fpi_ssm_mark_completed (ssm);
 +          break;
 +        }
-+      elan_legacy_frame_mode (&frame);
++      elan_legacy_frame_mode (&frame, self->firmware->mode);
 +      legacy_exchange_checked (self, &frame, 2, elan_legacy_parse_ack);
 +      break;
 +
@@ -782,6 +815,7 @@ index 0000000..cba65b3
 +}
 +
 +enum enroll_states {
++  ENROLL_INIT,
 +  ENROLL_COUNT,
 +  ENROLL_DRAIN,
 +  ENROLL_SCAN,
@@ -879,6 +913,10 @@ index 0000000..cba65b3
 +
 +  switch (fpi_ssm_get_cur_state (ssm))
 +    {
++    case ENROLL_INIT:
++      legacy_init_if_needed (self, ssm);
++      break;
++
 +    case ENROLL_COUNT:
 +      legacy_exchange_command (self, ELAN_LEGACY_OP_COUNT, 2, legacy_count_cb);
 +      break;
@@ -1193,10 +1231,10 @@ index 0000000..42d4596
 +                      DEVICE_ELANMOC_LEGACY, FpDevice)
 diff --git a/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.c b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.c
 new file mode 100644
-index 0000000..697ac78
+index 0000000..f807f26
 --- /dev/null
 +++ b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.c
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,391 @@
 +/*
 + * ELAN 04f3:0c5e (firmware 0x3014) match-on-chip protocol
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -1299,9 +1337,9 @@ index 0000000..697ac78
 +}
 +
 +void
-+elan_legacy_frame_mode (ElanLegacyFrame *frame)
++elan_legacy_frame_mode (ElanLegacyFrame *frame, guint8 mode)
 +{
-+  const guint8 bytes[] = { 0x40, 0xff, ELAN_LEGACY_OP_MODE, 0x03 };
++  const guint8 bytes[] = { 0x40, 0xff, ELAN_LEGACY_OP_MODE, mode };
 +
 +  frame_set (frame, bytes, sizeof (bytes));
 +}
@@ -1416,12 +1454,25 @@ index 0000000..697ac78
 +  return TRUE;
 +}
 +
++/* MODE differs between firmware versions, so unlisted ones are refused. */
++static const ElanLegacyFirmware firmwares[] = {
++  { .version = 0x0302, .mode = 0x00 },
++  { .version = 0x3014, .mode = 0x03 },
++};
++
++const ElanLegacyFirmware *
++elan_legacy_firmware_lookup (guint16 version)
++{
++  for (gsize i = 0; i < G_N_ELEMENTS (firmwares); i++)
++    if (firmwares[i].version == version)
++      return &firmwares[i];
++  return NULL;
++}
++
 +/* The firmware reply is the only one without the 0x40 prefix. */
 +gboolean
-+elan_legacy_parse_firmware (const guint8 *reply, gsize len, GError **error)
++elan_legacy_parse_firmware (const guint8 *reply, gsize len, guint16 *version, GError **error)
 +{
-+  guint version;
-+
 +  if (len != 2)
 +    {
 +      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
@@ -1429,13 +1480,7 @@ index 0000000..697ac78
 +      return FALSE;
 +    }
 +
-+  version = (reply[0] << 8) | reply[1];
-+  if (version != ELAN_LEGACY_FIRMWARE)
-+    {
-+      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED,
-+                   "Firmware %04x is not supported", version);
-+      return FALSE;
-+    }
++  *version = (reply[0] << 8) | reply[1];
 +  return TRUE;
 +}
 +
@@ -1583,10 +1628,10 @@ index 0000000..697ac78
 +}
 diff --git a/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.h b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.h
 new file mode 100644
-index 0000000..4b7c9e4
+index 0000000..2afe6fc
 --- /dev/null
 +++ b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.h
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,127 @@
 +/*
 + * ELAN 04f3:0c5e (firmware 0x3014) match-on-chip protocol
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -1614,7 +1659,6 @@ index 0000000..4b7c9e4
 +#define ELAN_LEGACY_EP_CMD_IN 0x83
 +#define ELAN_LEGACY_EP_SCAN_IN 0x84
 +
-+#define ELAN_LEGACY_FIRMWARE 0x3014
 +#define ELAN_LEGACY_SENSOR_SIZE 0x4f
 +#define ELAN_LEGACY_MAX_PRINTS 10
 +#define ELAN_LEGACY_ENROLL_STAGES 9
@@ -1644,6 +1688,12 @@ index 0000000..4b7c9e4
 +  gsize  len;
 +} ElanLegacyFrame;
 +
++typedef struct
++{
++  guint16 version;
++  guint8  mode;
++} ElanLegacyFirmware;
++
 +typedef enum {
 +  ELAN_LEGACY_SCAN_MATCH,
 +  ELAN_LEGACY_SCAN_NO_MATCH,
@@ -1656,7 +1706,8 @@ index 0000000..4b7c9e4
 +                                    ElanLegacyOp     op);
 +void     elan_legacy_frame_firmware (ElanLegacyFrame *frame);
 +void     elan_legacy_frame_dimensions (ElanLegacyFrame *frame);
-+void     elan_legacy_frame_mode (ElanLegacyFrame *frame);
++void     elan_legacy_frame_mode (ElanLegacyFrame *frame,
++                                 guint8           mode);
 +void     elan_legacy_frame_info (ElanLegacyFrame *frame,
 +                                 guint            slot);
 +void     elan_legacy_frame_enroll (ElanLegacyFrame *frame,
@@ -1667,6 +1718,8 @@ index 0000000..4b7c9e4
 +                                     const guint8    *uid,
 +                                     gsize            uid_len,
 +                                     GError         **error);
++
++const ElanLegacyFirmware *elan_legacy_firmware_lookup (guint16 version);
 +
 +gboolean elan_legacy_uid_valid (const guint8 *uid,
 +                                gsize         uid_len);
@@ -1680,6 +1733,7 @@ index 0000000..4b7c9e4
 +                                GError      **error);
 +gboolean elan_legacy_parse_firmware (const guint8 *reply,
 +                                     gsize         len,
++                                     guint16      *version,
 +                                     GError      **error);
 +gboolean elan_legacy_parse_dimensions (const guint8 *reply,
 +                                       gsize         len,
@@ -1754,10 +1808,10 @@ index ab09dc1..9ede8b8 100644
  subdir('examples')
 diff --git a/tests/elanmoc_legacy/harness.c b/tests/elanmoc_legacy/harness.c
 new file mode 100644
-index 0000000..43cc2df
+index 0000000..780c86a
 --- /dev/null
 +++ b/tests/elanmoc_legacy/harness.c
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,161 @@
 +/*
 + * Scripted USB harness for the ELAN 04f3:0c5e driver tests
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -1859,6 +1913,10 @@ index 0000000..43cc2df
 +  g_autoptr(JsonParser) parser = json_parser_new ();
 +  g_autoptr(GPtrArray) devices = NULL;
 +  g_autoptr(GAsyncResult) result = NULL;
++  const TestFirmware *firmware = data;
++
++  if (firmware)
++    script_firmware (firmware->version, firmware->mode);
 +
 +  g_setenv ("FP_DEVICE_EMULATION", "1", TRUE);
 +  FP_DEVICE_CLASS (type_class)->probe = probe;
@@ -1917,10 +1975,10 @@ index 0000000..43cc2df
 +}
 diff --git a/tests/elanmoc_legacy/harness.h b/tests/elanmoc_legacy/harness.h
 new file mode 100644
-index 0000000..7c28d72
+index 0000000..325ef31
 --- /dev/null
 +++ b/tests/elanmoc_legacy/harness.h
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,102 @@
 +/*
 + * Scripted USB harness for the ELAN 04f3:0c5e driver tests
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -1951,6 +2009,15 @@ index 0000000..7c28d72
 +
 +typedef void (*StepHook) (gpointer data);
 +
++/* Passed as test data to run a test against another firmware. */
++typedef struct
++{
++  const char *version;
++  const char *mode;
++} TestFirmware;
++
++extern const TestFirmware firmware_0302;
++
 +void expect_out (const char *hex);
 +void expect_out_identity (guint8 op);
 +const char *captured_identity (void);
@@ -1976,6 +2043,11 @@ index 0000000..7c28d72
 +void after_last_step (StepHook hook,
 +                      gpointer data);
 +
++void script_firmware (const char *version,
++                      const char *mode);
++void expect_firmware (void);
++void expect_mode_out (void);
++void expect_mode (void);
 +void script_init_start (void);
 +void script_handshake (guint count);
 +void script_open (guint count);
@@ -2069,10 +2141,10 @@ index 0000000..9efd0c0
 +)
 diff --git a/tests/elanmoc_legacy/test-enroll-delete.c b/tests/elanmoc_legacy/test-enroll-delete.c
 new file mode 100644
-index 0000000..f6221de
+index 0000000..c86d11d
 --- /dev/null
 +++ b/tests/elanmoc_legacy/test-enroll-delete.c
-@@ -0,0 +1,389 @@
+@@ -0,0 +1,416 @@
 +/*
 + * ELAN 04f3:0c5e driver tests: enrollment and deletion
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -2423,6 +2495,32 @@ index 0000000..f6221de
 +  g_assert_no_error (error);
 +}
 +
++/* After a failed initialization the next action starts with a full one. */
++static void
++test_clear_reinit_retried (Fixture *fixture, gconstpointer data)
++{
++  g_autoptr(FpPrint) template = new_template (fixture->device, "tester");
++  g_autoptr(FpPrint) print = NULL;
++  g_autoptr(GError) error = NULL;
++
++  expect_out ("40 ff 98");
++  expect_reply ("40 00");
++  expect_release ();
++  script_init_start ();
++  expect_out_error ("40 ff 00", G_USB_DEVICE_ERROR_IO);
++  g_assert_false (fp_device_clear_storage_sync (fixture->device, NULL, &error));
++  g_assert_error (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_IO);
++  g_clear_error (&error);
++
++  expect_release ();
++  script_open (ELAN_LEGACY_MAX_PRINTS);
++  expect_out ("40 ff 04");
++  expect_reply ("40 0a");
++  print = fp_device_enroll_sync (fixture->device, template, NULL, NULL, NULL, &error);
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_FULL);
++  g_assert_null (print);
++}
++
 +static void
 +test_clear_transport_error (Fixture *fixture, gconstpointer data)
 +{
@@ -2459,6 +2557,7 @@ index 0000000..f6221de
 +  ADD ("clear/prints-remain", test_clear_prints_remain);
 +  ADD ("clear/transport-error", test_clear_transport_error);
 +  ADD ("clear/reinit-fails", test_clear_reinit_fails);
++  ADD ("clear/reinit-retried", test_clear_reinit_retried);
 +
 +  return g_test_run ();
 +}
@@ -2696,10 +2795,10 @@ index 0000000..ccebfb5
 +}
 diff --git a/tests/elanmoc_legacy/test-open.c b/tests/elanmoc_legacy/test-open.c
 new file mode 100644
-index 0000000..3299467
+index 0000000..8dc2ebd
 --- /dev/null
 +++ b/tests/elanmoc_legacy/test-open.c
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,266 @@
 +/*
 + * ELAN 04f3:0c5e driver tests: open, close and capabilities
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -2789,8 +2888,6 @@ index 0000000..3299467
 +  script_init_start ();
 +  expect_out ("40 ff 00");
 +  expect_reply ("40 03");
-+  expect_out ("40 ff 14 03");
-+  expect_reply ("40 00");
 +  expect_out ("40 19");
 +  expect_reply ("30 15");
 +
@@ -2803,10 +2900,8 @@ index 0000000..3299467
 +  script_init_start ();
 +  expect_out ("40 ff 00");
 +  expect_reply ("40 03");
-+  expect_out ("40 ff 14 03");
-+  expect_reply ("40 00");
-+  expect_out ("40 19");
-+  expect_reply ("30 14");
++  expect_firmware ();
++  expect_mode ();
 +  expect_out ("00 0c");
 +  expect_reply ("50 00 50 00");
 +
@@ -2819,7 +2914,8 @@ index 0000000..3299467
 +  script_init_start ();
 +  expect_out ("40 ff 00");
 +  expect_reply ("40 03");
-+  expect_out ("40 ff 14 03");
++  expect_firmware ();
++  expect_mode_out ();
 +  expect_reply ("40 01");
 +
 +  assert_open_fails (fixture, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
@@ -2831,10 +2927,8 @@ index 0000000..3299467
 +  script_init_start ();
 +  expect_out ("40 ff 00");
 +  expect_reply ("40 03");
-+  expect_out ("40 ff 14 03");
-+  expect_reply ("40 00");
-+  expect_out ("40 19");
-+  expect_reply ("30 14");
++  expect_firmware ();
++  expect_mode ();
 +  expect_out ("00 0c");
 +  expect_reply ("4f 00 4f 00");
 +  expect_out ("40 ff 04");
@@ -2872,10 +2966,8 @@ index 0000000..3299467
 +  for (guint i = 0; i < ELAN_LEGACY_EMPTY_READS_MAX; i++)
 +    expect_reply ("");
 +  expect_reply ("40 03");
-+  expect_out ("40 ff 14 03");
-+  expect_reply ("40 00");
-+  expect_out ("40 19");
-+  expect_reply ("30 14");
++  expect_firmware ();
++  expect_mode ();
 +  expect_out ("00 0c");
 +  expect_reply ("4f 00 4f 00");
 +  expect_out ("40 ff 04");
@@ -2952,6 +3044,10 @@ index 0000000..3299467
 +  g_test_add ("/elanmoc_legacy/" path, Fixture, NULL, setup, test, fixture_teardown)
 +
 +  ADD ("open/ok", fixture_setup, test_open);
++  g_test_add ("/elanmoc_legacy/firmware-0302/open/ok", Fixture, &firmware_0302,
++              fixture_setup, test_open, fixture_teardown);
++  g_test_add ("/elanmoc_legacy/firmware-0302/open/mode-refused", Fixture, &firmware_0302,
++              fixture_setup, test_open_mode_refused, fixture_teardown);
 +  ADD ("open/ready-retry", fixture_setup, test_open_ready_retry);
 +  ADD ("open/never-ready", fixture_setup, test_open_never_ready);
 +  ADD ("open/firmware-unsupported", fixture_setup, test_open_firmware);
@@ -2971,10 +3067,10 @@ index 0000000..3299467
 +}
 diff --git a/tests/elanmoc_legacy/test-proto.c b/tests/elanmoc_legacy/test-proto.c
 new file mode 100644
-index 0000000..c978a50
+index 0000000..7929516
 --- /dev/null
 +++ b/tests/elanmoc_legacy/test-proto.c
-@@ -0,0 +1,419 @@
+@@ -0,0 +1,450 @@
 +/*
 + * Tests for the ELAN 04f3:0c5e protocol helpers
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -3028,7 +3124,7 @@ index 0000000..c978a50
 +  const guint8 clear[] = { 0x40, 0xff, 0x98 };
 +  const guint8 firmware[] = { 0x40, 0x19 };
 +  const guint8 dimensions[] = { 0x00, 0x0c };
-+  const guint8 mode[] = { 0x40, 0xff, 0x14, 0x03 };
++  const guint8 mode[] = { 0x40, 0xff, 0x14, 0x03 }, mode_zero[] = { 0x40, 0xff, 0x14, 0x00 };
 +  const guint8 info[] = { 0x40, 0xff, 0x12, 0x09 };
 +  const guint8 enroll[] = { 0x40, 0xff, 0x01, 0x02, 0x09, 0x08, 0x00 };
 +
@@ -3040,8 +3136,10 @@ index 0000000..c978a50
 +  assert_frame (&frame, firmware, sizeof (firmware));
 +  elan_legacy_frame_dimensions (&frame);
 +  assert_frame (&frame, dimensions, sizeof (dimensions));
-+  elan_legacy_frame_mode (&frame);
++  elan_legacy_frame_mode (&frame, 0x03);
 +  assert_frame (&frame, mode, sizeof (mode));
++  elan_legacy_frame_mode (&frame, 0x00);
++  assert_frame (&frame, mode_zero, sizeof (mode_zero));
 +  elan_legacy_frame_info (&frame, 9);
 +  assert_frame (&frame, info, sizeof (info));
 +  elan_legacy_frame_enroll (&frame, 2, 8);
@@ -3132,11 +3230,12 @@ index 0000000..c978a50
 +  g_autoptr(GError) error = NULL;
 +  const guint8 ready[] = { 0x40, 0x03 }, busy[] = { 0x40, 0x00 };
 +  const guint8 ack[] = { 0x40, 0x00 }, nak[] = { 0x40, 0x01 }, no_prefix[] = { 0x41, 0x00 };
-+  const guint8 firmware[] = { 0x30, 0x14 }, firmware_new[] = { 0x30, 0x15 };
++  const guint8 firmware[] = { 0x30, 0x14 }, firmware_0302[] = { 0x03, 0x02 };
 +  const guint8 dimensions[] = { 0x4f, 0x00, 0x4f, 0x00 }, dimensions_bad[] = { 0x4f, 0x00, 0x50, 0x00 };
 +  const guint8 count[] = { 0x40, 0x0a }, count_bad[] = { 0x40, 0x0b };
 +  gboolean flag = FALSE;
 +  guint value = 99;
++  guint16 version;
 +
 +  g_assert_true (elan_legacy_parse_ready (ready, 2, &flag, &error));
 +  g_assert_true (flag);
@@ -3157,13 +3256,19 @@ index 0000000..c978a50
 +  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
 +  g_clear_error (&error);
 +
-+  g_assert_true (elan_legacy_parse_firmware (firmware, 2, &error));
-+  g_assert_false (elan_legacy_parse_firmware (firmware_new, 2, &error));
-+  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED);
-+  g_clear_error (&error);
-+  g_assert_false (elan_legacy_parse_firmware (firmware, 3, &error));
++  g_assert_true (elan_legacy_parse_firmware (firmware, 2, &version, &error));
++  g_assert_no_error (error);
++  g_assert_cmphex (version, ==, 0x3014);
++  g_assert_true (elan_legacy_parse_firmware (firmware_0302, 2, &version, &error));
++  g_assert_cmphex (version, ==, 0x0302);
++  version = 0xaaaa;
++  g_assert_false (elan_legacy_parse_firmware (firmware, 3, &version, &error));
 +  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
 +  g_clear_error (&error);
++  g_assert_false (elan_legacy_parse_firmware (firmware, 1, &version, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
++  g_clear_error (&error);
++  g_assert_cmphex (version, ==, 0xaaaa);
 +
 +  g_assert_true (elan_legacy_parse_dimensions (dimensions, 4, &error));
 +  g_assert_false (elan_legacy_parse_dimensions (dimensions_bad, 4, &error));
@@ -3179,6 +3284,27 @@ index 0000000..c978a50
 +  g_assert_false (elan_legacy_parse_count (count_bad, 2, &value, &error));
 +  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
 +  g_assert_cmpuint (value, ==, 99);
++}
++
++static void
++test_firmware_lookup (void)
++{
++  const ElanLegacyFirmware *firmware;
++
++  firmware = elan_legacy_firmware_lookup (0x3014);
++  g_assert_nonnull (firmware);
++  g_assert_cmphex (firmware->version, ==, 0x3014);
++  g_assert_cmphex (firmware->mode, ==, 0x03);
++
++  firmware = elan_legacy_firmware_lookup (0x0302);
++  g_assert_nonnull (firmware);
++  g_assert_cmphex (firmware->version, ==, 0x0302);
++  g_assert_cmphex (firmware->mode, ==, 0x00);
++
++  g_assert_null (elan_legacy_firmware_lookup (0x3015));
++  g_assert_null (elan_legacy_firmware_lookup (0x1430));
++  g_assert_null (elan_legacy_firmware_lookup (0x0000));
++  g_assert_null (elan_legacy_firmware_lookup (0xffff));
 +}
 +
 +static void
@@ -3386,6 +3512,7 @@ index 0000000..c978a50
 +  g_test_add_func ("/elanmoc_legacy/proto/frame-bounds", test_frame_bounds);
 +  g_test_add_func ("/elanmoc_legacy/proto/uid", test_uid);
 +  g_test_add_func ("/elanmoc_legacy/proto/parse-simple", test_parse_simple);
++  g_test_add_func ("/elanmoc_legacy/proto/firmware-lookup", test_firmware_lookup);
 +  g_test_add_func ("/elanmoc_legacy/proto/parse-scan", test_parse_scan);
 +  g_test_add_func ("/elanmoc_legacy/proto/parse-enroll-delete", test_parse_enroll_delete);
 +  g_test_add_func ("/elanmoc_legacy/proto/parse-info", test_parse_info);
@@ -3396,10 +3523,10 @@ index 0000000..c978a50
 +}
 diff --git a/tests/elanmoc_legacy/test-suspend.c b/tests/elanmoc_legacy/test-suspend.c
 new file mode 100644
-index 0000000..aeab52b
+index 0000000..90ed8a7
 --- /dev/null
 +++ b/tests/elanmoc_legacy/test-suspend.c
-@@ -0,0 +1,452 @@
+@@ -0,0 +1,462 @@
 +/*
 + * ELAN 04f3:0c5e driver tests: system suspend and resume
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -3553,8 +3680,7 @@ index 0000000..aeab52b
 +  expect_out ("40 ff 04");
 +  expect_reply ("40 01");
 +  after_last_step (request_suspend, &run);
-+  expect_out ("40 ff 14 03");
-+  expect_reply ("40 00");
++  expect_mode ();
 +  expect_drain_empty ();
 +
 +  start_verify (&run, fixture->device);
@@ -3656,6 +3782,7 @@ index 0000000..aeab52b
 +  g_assert_error (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE);
 +}
 +
++/* A failed initialization after resume is retried by the next verification. */
 +static void
 +test_reinit_fails (Fixture *fixture, gconstpointer data)
 +{
@@ -3675,12 +3802,22 @@ index 0000000..aeab52b
 +  script_init_start ();
 +  expect_out ("40 ff 00");
 +  expect_reply ("40 03");
-+  expect_out ("40 ff 14 03");
++  expect_firmware ();
++  expect_mode_out ();
 +  expect_reply_error (G_USB_DEVICE_ERROR_IO);
 +  resume (fixture->device);
 +  g_assert_false (finish_verify (&run, &matched, &error));
 +  g_assert_error (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_IO);
 +  g_assert_false (matched);
++
++  expect_release ();
++  script_open (1);
++  script_identify (1);
++  expect_scan ("40 00");
++  expect_out ("40 ff 12 00");
++  expect_reply_info (TEST_UID, ELAN_LEGACY_REPLY_MAX);
++  start_verify (&run, fixture->device);
++  assert_matched (&run);
 +}
 +
 +static void
@@ -3738,8 +3875,7 @@ index 0000000..aeab52b
 +  script_handshake (1);
 +  expect_out ("40 ff 04");
 +  expect_reply ("40 01");
-+  expect_out ("40 ff 14 03");
-+  expect_reply ("40 00");
++  expect_mode ();
 +  expect_drain_empty ();
 +  resume (fixture->device);
 +  finish_suspend (&run, TRUE);
@@ -3835,7 +3971,8 @@ index 0000000..aeab52b
 +  g_test_init (&argc, &argv, NULL);
 +
 +#define ADD(path, test) \
-+  g_test_add ("/elanmoc_legacy/suspend/" path, Fixture, NULL, fixture_setup_open, test, fixture_teardown)
++  g_test_add ("/elanmoc_legacy/suspend/" path, Fixture, NULL, fixture_setup_open, test, fixture_teardown); \
++  g_test_add ("/elanmoc_legacy/firmware-0302/suspend/" path, Fixture, &firmware_0302, fixture_setup_open, test, fixture_teardown)
 +
 +  ADD ("idle", test_idle);
 +  ADD ("during-scan", test_during_scan);
@@ -3854,10 +3991,10 @@ index 0000000..aeab52b
 +}
 diff --git a/tests/elanmoc_legacy/test-verify.c b/tests/elanmoc_legacy/test-verify.c
 new file mode 100644
-index 0000000..229c30d
+index 0000000..8028567
 --- /dev/null
 +++ b/tests/elanmoc_legacy/test-verify.c
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,403 @@
 +/*
 + * ELAN 04f3:0c5e driver tests: verification and identification
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -4049,8 +4186,7 @@ index 0000000..229c30d
 +{
 +  expect_out ("40 ff 04");
 +  expect_reply ("40 01");
-+  expect_out ("40 ff 14 03");
-+  expect_reply ("40 00");
++  expect_mode ();
 +  expect_drain_stale ("40 00");
 +  expect_drain_stale ("40 00");
 +  expect_drain_empty ();
@@ -4068,8 +4204,7 @@ index 0000000..229c30d
 +{
 +  expect_out ("40 ff 04");
 +  expect_reply ("40 01");
-+  expect_out ("40 ff 14 03");
-+  expect_reply ("40 00");
++  expect_mode ();
 +  for (guint i = 0; i < ELAN_LEGACY_DRAIN_MAX; i++)
 +    {
 +      expect_drain_stale ("40 00");
@@ -4179,8 +4314,7 @@ index 0000000..229c30d
 +  expect_out ("40 ff 04");
 +  expect_reply ("40 01");
 +  after_last_step (cancel_now, cancellable);
-+  expect_out ("40 ff 14 03");
-+  expect_reply ("40 00");
++  expect_mode ();
 +  expect_drain_empty ();
 +
 +  g_assert_false (fp_device_verify_sync (fixture->device, print, cancellable, NULL, NULL,
@@ -4237,7 +4371,8 @@ index 0000000..229c30d
 +  g_test_init (&argc, &argv, NULL);
 +
 +#define ADD(path, test) \
-+  g_test_add ("/elanmoc_legacy/" path, Fixture, NULL, fixture_setup_open, test, fixture_teardown)
++  g_test_add ("/elanmoc_legacy/" path, Fixture, NULL, fixture_setup_open, test, fixture_teardown); \
++  g_test_add ("/elanmoc_legacy/firmware-0302/" path, Fixture, &firmware_0302, fixture_setup_open, test, fixture_teardown)
 +
 +  ADD ("verify/match", test_match);
 +  ADD ("verify/finger-status", test_finger_status);
@@ -4265,10 +4400,10 @@ index 0000000..229c30d
 +}
 diff --git a/tests/elanmoc_legacy/transcript.c b/tests/elanmoc_legacy/transcript.c
 new file mode 100644
-index 0000000..2e68b7b
+index 0000000..90c9c24
 --- /dev/null
 +++ b/tests/elanmoc_legacy/transcript.c
-@@ -0,0 +1,583 @@
+@@ -0,0 +1,612 @@
 +/*
 + * Scripted USB transcript for the ELAN 04f3:0c5e driver tests
 + * Copyright (C) 2026 Khatai Huseynzada
@@ -4317,6 +4452,10 @@ index 0000000..2e68b7b
 +} Step;
 +
 +static GArray *script;
++static const char *firmware_reply = "30 14";
++static const char *mode_command = "40 ff 14 03";
++
++const TestFirmware firmware_0302 = { "03 02", "40 ff 14 00" };
 +static guint next_step;
 +
 +#define RESET_DELAY_SLACK_MS 50
@@ -4535,6 +4674,33 @@ index 0000000..2e68b7b
 +}
 +
 +void
++script_firmware (const char *version, const char *mode)
++{
++  firmware_reply = version;
++  mode_command = mode;
++}
++
++void
++expect_firmware (void)
++{
++  expect_out ("40 19");
++  expect_reply (firmware_reply);
++}
++
++void
++expect_mode_out (void)
++{
++  expect_out (mode_command);
++}
++
++void
++expect_mode (void)
++{
++  expect_mode_out ();
++  expect_reply ("40 00");
++}
++
++void
 +script_init_start (void)
 +{
 +  expect_reset ();
@@ -4548,10 +4714,8 @@ index 0000000..2e68b7b
 +
 +  expect_out ("40 ff 00");
 +  expect_reply ("40 03");
-+  expect_out ("40 ff 14 03");
-+  expect_reply ("40 00");
-+  expect_out ("40 19");
-+  expect_reply ("30 14");
++  expect_firmware ();
++  expect_mode ();
 +  expect_out ("00 0c");
 +  expect_reply ("4f 00 4f 00");
 +  expect_out ("40 ff 04");
@@ -4579,8 +4743,7 @@ index 0000000..2e68b7b
 +
 +  expect_out ("40 ff 04");
 +  expect_reply (count_reply);
-+  expect_out ("40 ff 14 03");
-+  expect_reply ("40 00");
++  expect_mode ();
 +  expect_drain_empty ();
 +  expect_out ("40 ff 03");
 +}
@@ -4595,6 +4758,7 @@ index 0000000..2e68b7b
 +
 +  g_clear_pointer (&script, g_array_unref);
 +  next_step = 0;
++  script_firmware ("30 14", "40 ff 14 03");
 +
 +  g_assert_null (held_task);
 +  g_clear_pointer (&identity, g_free);
