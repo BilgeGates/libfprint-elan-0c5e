@@ -348,6 +348,32 @@ test_clear_reinit_fails (Fixture *fixture, gconstpointer data)
   g_assert_no_error (error);
 }
 
+/* After a failed initialization the next action starts with a full one. */
+static void
+test_clear_reinit_retried (Fixture *fixture, gconstpointer data)
+{
+  g_autoptr(FpPrint) template = new_template (fixture->device, "tester");
+  g_autoptr(FpPrint) print = NULL;
+  g_autoptr(GError) error = NULL;
+
+  expect_out ("40 ff 98");
+  expect_reply ("40 00");
+  expect_release ();
+  script_init_start ();
+  expect_out_error ("40 ff 00", G_USB_DEVICE_ERROR_IO);
+  g_assert_false (fp_device_clear_storage_sync (fixture->device, NULL, &error));
+  g_assert_error (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_IO);
+  g_clear_error (&error);
+
+  expect_release ();
+  script_open (ELAN_LEGACY_MAX_PRINTS);
+  expect_out ("40 ff 04");
+  expect_reply ("40 0a");
+  print = fp_device_enroll_sync (fixture->device, template, NULL, NULL, NULL, &error);
+  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_FULL);
+  g_assert_null (print);
+}
+
 static void
 test_clear_transport_error (Fixture *fixture, gconstpointer data)
 {
@@ -384,6 +410,7 @@ main (int argc, char **argv)
   ADD ("clear/prints-remain", test_clear_prints_remain);
   ADD ("clear/transport-error", test_clear_transport_error);
   ADD ("clear/reinit-fails", test_clear_reinit_fails);
+  ADD ("clear/reinit-retried", test_clear_reinit_retried);
 
   return g_test_run ();
 }

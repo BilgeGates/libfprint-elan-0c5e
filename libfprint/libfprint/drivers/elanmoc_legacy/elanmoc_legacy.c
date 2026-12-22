@@ -395,6 +395,7 @@ enum init_states {
   INIT_MODE,
   INIT_DIMENSIONS,
   INIT_COUNT,
+  INIT_DONE,
   INIT_NUM_STATES,
 };
 
@@ -507,6 +508,7 @@ init_run_state (FpiSsm *ssm, FpDevice *device)
   switch (fpi_ssm_get_cur_state (ssm))
     {
     case INIT_RESET:
+      self->needs_init = TRUE;
       if (!legacy_release_interface (self, &error))
         {
           fp_dbg ("Releasing the interface before reset failed: %s", error->message);
@@ -553,6 +555,11 @@ init_run_state (FpiSsm *ssm, FpDevice *device)
     case INIT_COUNT:
       legacy_exchange_command (self, ELAN_LEGACY_OP_COUNT, 2, legacy_count_cb);
       break;
+
+    case INIT_DONE:
+      self->needs_init = FALSE;
+      fpi_ssm_mark_completed (ssm);
+      break;
     }
 }
 
@@ -560,6 +567,16 @@ static void
 legacy_start_init (FpiDeviceElanmocLegacy *self, FpiSsm *parent)
 {
   fpi_ssm_start_subsm (parent, fpi_ssm_new (FP_DEVICE (self), init_run_state, INIT_NUM_STATES));
+}
+
+/* A failed initialization leaves needs_init set, so the next action retries it. */
+static void
+legacy_init_if_needed (FpiDeviceElanmocLegacy *self, FpiSsm *parent)
+{
+  if (self->needs_init)
+    legacy_start_init (self, parent);
+  else
+    fpi_ssm_next_state (parent);
 }
 
 static void
@@ -731,13 +748,7 @@ identify_run_state (FpiSsm *ssm, FpDevice *device)
   switch (fpi_ssm_get_cur_state (ssm))
     {
     case IDENTIFY_INIT:
-      if (!self->needs_init)
-        {
-          fpi_ssm_next_state (ssm);
-          break;
-        }
-      self->needs_init = FALSE;
-      legacy_start_init (self, ssm);
+      legacy_init_if_needed (self, ssm);
       break;
 
     case IDENTIFY_COUNT:
@@ -798,6 +809,7 @@ legacy_identify_restart (FpiDeviceElanmocLegacy *self)
 }
 
 enum enroll_states {
+  ENROLL_INIT,
   ENROLL_COUNT,
   ENROLL_DRAIN,
   ENROLL_SCAN,
@@ -895,6 +907,10 @@ enroll_run_state (FpiSsm *ssm, FpDevice *device)
 
   switch (fpi_ssm_get_cur_state (ssm))
     {
+    case ENROLL_INIT:
+      legacy_init_if_needed (self, ssm);
+      break;
+
     case ENROLL_COUNT:
       legacy_exchange_command (self, ELAN_LEGACY_OP_COUNT, 2, legacy_count_cb);
       break;

@@ -253,6 +253,7 @@ test_device_lost_on_resume (Fixture *fixture, gconstpointer data)
   g_assert_error (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE);
 }
 
+/* A failed initialization after resume is retried by the next verification. */
 static void
 test_reinit_fails (Fixture *fixture, gconstpointer data)
 {
@@ -279,6 +280,15 @@ test_reinit_fails (Fixture *fixture, gconstpointer data)
   g_assert_false (finish_verify (&run, &matched, &error));
   g_assert_error (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_IO);
   g_assert_false (matched);
+
+  expect_release ();
+  script_open (1);
+  script_identify (1);
+  expect_scan ("40 00");
+  expect_out ("40 ff 12 00");
+  expect_reply_info (TEST_UID, ELAN_LEGACY_REPLY_MAX);
+  start_verify (&run, fixture->device);
+  assert_matched (&run);
 }
 
 static void

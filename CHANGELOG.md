@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- If the initialization after resume or after clearing the storage fails, the
+  next verification or enrollment runs it again. Before, it was skipped and
+  the scan started on a sensor that was not initialized.
 - The firmware version is read before MODE is sent. An unsupported firmware
   used to receive MODE `03` before it was refused. The MODE value now comes from
   a firmware table; for 3014 it is unchanged.
