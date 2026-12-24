@@ -65,7 +65,17 @@ free of all defects.
 
 ## Hardware results
 
-### Unreleased (2026-12-21)
+### 0.3.0, firmware check before MODE (2026-12-22)
+
+The driver code of 0.3.0, through the libfprint API on firmware 3014:
+
+| Test | Result |
+| --- | --- |
+| Verification | matched |
+| Verification for 10 s without a finger | no result |
+| Verification waiting across suspend | matched after resume |
+
+### 0.3.0, before the firmware change (2026-12-21)
 
 The driver with only `identify`, through the libfprint API on the same laptop:
 

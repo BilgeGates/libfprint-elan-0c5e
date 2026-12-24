@@ -1,6 +1,6 @@
 {
   "project": "libfprint-elan-0c5e",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "target": {
     "model": "HP ProBook 450 G8",
     "usb_id": "04f3:0c5e",

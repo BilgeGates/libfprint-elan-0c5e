@@ -1,6 +1,6 @@
 # Installation and use
 
-This release supports one sensor and firmware. Check `lsusb -d 04f3:0c5e`
+This release supports one sensor, with firmware `3014` or `0302`. Check `lsusb -d 04f3:0c5e`
 first; a matching laptop model name is not enough. The library is built with
 only the `elanmoc_legacy` driver, so replacing the distribution package also
 removes support for every other fingerprint reader.

@@ -1,3 +1,13 @@
+# 0.3.0
+
+Released 2026-12-24. Sensors with firmware 0302 are supported; a user tested the
+driver on one (libfprint !724). The firmware version is now read before the MODE
+command is sent, so an unknown firmware is refused without receiving it. If the
+initialization after resume or after clearing the storage fails, the next
+verification or enrollment repeats it. The driver code is the version proposed
+upstream in !724. Enrolled fingers stay valid. Arch recipe revision
+1:1.94.100-13.
+
 # 0.2.4
 
 Released 2026-11-30. Test-only release: the check of the wait after the USB

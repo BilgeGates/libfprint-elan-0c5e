@@ -50,7 +50,7 @@ target = output / f'{stem}.tar.gz'
 patches = sorted((root / 'patches').glob('0*.patch'))
 if not patches:
     raise SystemExit('No patches found.')
-patch = output / f'elan-0c5e-fw3014-{version}.patch'
+patch = output / f'elan-0c5e-{version}.patch'
 arch_source = output / 'libfprint-elan-source.tar.gz'
 checksum = output / 'SHA256SUMS'
 if any(p.exists() for p in [target, patch, arch_source, checksum]):

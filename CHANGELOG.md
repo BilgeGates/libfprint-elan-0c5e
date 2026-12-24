@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-24
 
 - Firmware 0302 is supported, with MODE `00`. A user reported the value and tested
   this driver on that firmware (libfprint !724).
@@ -20,6 +20,9 @@
   core change, duplicated paragraphs and statements that did not match the code
   (draining happens once per operation, not before every scan; libfprint does
   not call the driver for a delete or clear during suspend).
+- The combined release patch is named `elan-0c5e-VERSION.patch`, without the
+  firmware version.
+- Arch recipe revision 13.
 
 ## 0.2.4 — 2026-11-30
 
