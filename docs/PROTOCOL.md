@@ -1,6 +1,6 @@
-# Firmware 3014 protocol notes
+# Protocol notes
 
-Target: USB `04f3:0c5e`, interface 0, firmware raw bytes `30 14`, sensor dimensions `4f 00 4f 00` (79×79).
+Target: USB `04f3:0c5e`, interface 0, firmware raw bytes `30 14` or `03 02`, sensor dimensions `4f 00 4f 00` (79×79).
 
 ## Endpoints and commands
 
@@ -44,7 +44,7 @@ not listed here is refused without sending MODE.
 
 | Firmware | Mode | Verified |
 | --- | --- | --- |
-| `0302` | `00` | By a user on another HP ProBook 450 G8 with a patched `elanmoc` (libfprint !724); not yet with this driver |
+| `0302` | `00` | By a user with this driver on another HP ProBook 450 G8 (libfprint !724), see [Testing](TESTING.md) |
 | `3014` | `03` | On hardware by this project, see [Testing](TESTING.md) |
 
 On `0302`, the same user reported that mode `03` answers every scan with

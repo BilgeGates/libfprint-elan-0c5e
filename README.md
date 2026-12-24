@@ -18,7 +18,8 @@ driver is needed.
 | System | Arch Linux x86_64 |
 | Integration | libfprint 1.94.100, fprintd 1.94.5, KDE Plasma |
 
-Firmware `0302` is accepted too, but not yet tested with this driver.
+Firmware `0302` works too: a user tested it on another HP ProBook 450 G8 with
+Ubuntu 26.04 and fprintd 1.94.5, see [Test results](docs/TESTING.md).
 
 Check `lsusb -d 04f3:0c5e` before installing. Other hardware, firmware and
 distributions are untested. The package replaces the distribution's libfprint

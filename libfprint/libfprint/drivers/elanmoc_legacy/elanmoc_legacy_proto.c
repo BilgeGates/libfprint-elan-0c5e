@@ -1,5 +1,5 @@
 /*
- * ELAN 04f3:0c5e (firmware 0x3014) match-on-chip protocol
+ * ELAN 04f3:0c5e match-on-chip protocol
  * Copyright (C) 2026 Khatai Huseynzada
  *
  * This library is free software; you can redistribute it and/or

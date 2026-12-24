@@ -11,7 +11,7 @@ KDE / fprintd-* clients
           |
       GUsb / libusb
           |
- ELAN 04f3:0c5e, firmware 3014 (stores templates and matches on chip)
+ ELAN 04f3:0c5e sensor (stores templates and matches on chip)
 ```
 
 This is a libfprint driver in userspace, not a kernel module. The sensor's

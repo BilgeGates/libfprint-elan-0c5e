@@ -1,11 +1,11 @@
 diff --git a/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.c b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.c
 new file mode 100644
-index 0000000..dfba3ed
+index 0000000..ecdef62
 --- /dev/null
 +++ b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.c
 @@ -0,0 +1,1187 @@
 +/*
-+ * ELAN 04f3:0c5e (firmware 0x3014) match-on-chip driver for libfprint
++ * ELAN 04f3:0c5e match-on-chip driver for libfprint
 + * Copyright (C) 2026 Khatai Huseynzada
 + *
 + * This library is free software; you can redistribute it and/or
@@ -1193,12 +1193,12 @@ index 0000000..dfba3ed
 +}
 diff --git a/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.h b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.h
 new file mode 100644
-index 0000000..42d4596
+index 0000000..7458920
 --- /dev/null
 +++ b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy.h
 @@ -0,0 +1,32 @@
 +/*
-+ * ELAN 04f3:0c5e (firmware 0x3014) match-on-chip driver for libfprint
++ * ELAN 04f3:0c5e match-on-chip driver for libfprint
 + * Copyright (C) 2026 Khatai Huseynzada
 + *
 + * This library is free software; you can redistribute it and/or
@@ -1231,12 +1231,12 @@ index 0000000..42d4596
 +                      DEVICE_ELANMOC_LEGACY, FpDevice)
 diff --git a/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.c b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.c
 new file mode 100644
-index 0000000..f807f26
+index 0000000..8a17bba
 --- /dev/null
 +++ b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.c
 @@ -0,0 +1,391 @@
 +/*
-+ * ELAN 04f3:0c5e (firmware 0x3014) match-on-chip protocol
++ * ELAN 04f3:0c5e match-on-chip protocol
 + * Copyright (C) 2026 Khatai Huseynzada
 + *
 + * This library is free software; you can redistribute it and/or
@@ -1628,12 +1628,12 @@ index 0000000..f807f26
 +}
 diff --git a/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.h b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.h
 new file mode 100644
-index 0000000..2afe6fc
+index 0000000..cd4d981
 --- /dev/null
 +++ b/libfprint/drivers/elanmoc_legacy/elanmoc_legacy_proto.h
 @@ -0,0 +1,127 @@
 +/*
-+ * ELAN 04f3:0c5e (firmware 0x3014) match-on-chip protocol
++ * ELAN 04f3:0c5e match-on-chip protocol
 + * Copyright (C) 2026 Khatai Huseynzada
 + *
 + * This library is free software; you can redistribute it and/or

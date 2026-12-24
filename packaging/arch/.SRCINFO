@@ -22,6 +22,6 @@ pkgbase = libfprint-elan-0c5e
 	conflicts = libfprint
 	options = !debug
 	source = libfprint-elan-source.tar.gz
-	sha256sums = 6102e71828a5819a58312ac6413c92cc42b832a551760b26a5a4041d4fa2a518
+	sha256sums = f0ac3af44df07e9532bf5c4c264a9b680e39ced149f8b048ea0de140de370c19
 
 pkgname = libfprint-elan-0c5e

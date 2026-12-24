@@ -18,7 +18,7 @@ hard failure in the driver tests.
 | `fpi-device`, `fpi-ssm`, `fpi-assembling` | upstream | Unchanged upstream suites |
 
 The verify and suspend suites and two open tests run once for firmware 3014
-and once for 0302. This driver has not been run on a sensor with firmware 0302.
+and once for 0302.
 
 ### How the driver tests work
 
@@ -79,6 +79,21 @@ The driver with only `identify`, through the libfprint API on the same laptop:
 Three more suspend rounds do not count: in one the test script blocked the main
 loop, which cut the wait short (it matched), and in two the finger was read before
 the laptop slept.
+
+### Firmware 0302 (user report, 2026-12-23)
+
+Reported by a user in libfprint !724, not measured by this project: HP ProBook
+450 G8, firmware 0302, Ubuntu 26.04, fprintd 1.94.5, with the driver as proposed
+upstream (commit `d647a6bf`). The storage was cleared and the finger enrolled
+again first.
+
+| Check | Result |
+| --- | --- |
+| Enroll, then verify | match |
+| Finger that is not enrolled | rejected |
+| Delete | works, `fprintd-list` is empty afterwards |
+| Verify after s2idle, sensor idle during sleep | match |
+| Verify waiting across s2idle | match, 2 of 2 |
 
 ### 0.2.0 (2026-11-28)
 

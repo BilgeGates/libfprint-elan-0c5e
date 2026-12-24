@@ -19,10 +19,10 @@
       "sha256": "052058cddaa8838fe37795b0ce1fa3756ae2fdd08b53c6b573e5738c9288aca3"
     },
     "patches/0002-elanmoc_legacy-add-driver-for-elan-04f3-0c5e.patch": {
-      "sha256": "54830dff822a7fd05cbd8be52f30c1f657eb2b65df9b4abe2616c0670a630c14"
+      "sha256": "eafc9b80c2e7775db8c13faf2d0de8e4efbe60b6253b3eda05e0d143d4d03670"
     },
     "libfprint-elan-source.tar.gz": {
-      "sha256": "6102e71828a5819a58312ac6413c92cc42b832a551760b26a5a4041d4fa2a518"
+      "sha256": "f0ac3af44df07e9532bf5c4c264a9b680e39ced149f8b048ea0de140de370c19"
     }
   },
   "later_user_reports": [
